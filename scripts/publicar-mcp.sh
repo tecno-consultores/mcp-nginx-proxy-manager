@@ -78,30 +78,72 @@ verify_manifest_parity() {
 
 publish_npm() {
   if [[ "${DRY_RUN}" == "true" ]]; then
-    docker run --rm --restart=no --network none \
-      --security-opt=no-new-privileges:true --cap-drop=ALL \
-      -u "${QA_UID}:${QA_GID}" -e HOME=/tmp \
-      -v "${REPO_ROOT}:/app" -w /app "${NODE_IMAGE}" \
-      pnpm publish --dry-run --no-git-checks
+    "${REPO_ROOT}/scripts/qa.sh" pack
     return 0
   fi
-
   if [[ -z "${NPM_TOKEN:-}" ]]; then
-    echo "ERROR: NPM_TOKEN is required for live npmjs publish." >&2
-    exit 1
+    echo "ERROR: NPM_TOKEN is required in .env (0600) or environment for 100% local Docker npm publish." >&2
+    exit 4
   fi
-
   docker run --rm --restart=no \
     --security-opt=no-new-privileges:true --cap-drop=ALL \
-    -u "${QA_UID}:${QA_GID}" -e HOME=/tmp -e NPM_TOKEN="${NPM_TOKEN}" \
-    -v "${REPO_ROOT}:/app" -w /app "${NODE_IMAGE}" \
-    sh -c 'printf "//registry.npmjs.org/:_authToken=%s\n" "$NPM_TOKEN" > /tmp/.npmrc && chmod 0600 /tmp/.npmrc && pnpm publish --access public --no-git-checks --userconfig /tmp/.npmrc'
+    -u "${QA_UID}:${QA_GID}" \
+    -e HOME=/tmp -e NPM_CONFIG_CACHE=/tmp/.npm -e PNPM_HOME=/tmp/.pnpm \
+    -e pnpm_config_store_dir=/tmp/.pnpm-store -e pnpm_config_manage_package_manager_versions=false \
+    -e NODE_AUTH_TOKEN="${NPM_TOKEN}" \
+    -v "${REPO_ROOT}:/app:ro" -w /app "${NODE_IMAGE}" \
+    bash -euo pipefail -c '
+      umask 077
+      trap "rm -f /tmp/.npmrc" EXIT
+      printf "//registry.npmjs.org/:_authToken=%s\nregistry=https://registry.npmjs.org/\n" "${NODE_AUTH_TOKEN}" > /tmp/.npmrc
+      chmod 600 /tmp/.npmrc
+      export NPM_CONFIG_USERCONFIG=/tmp/.npmrc
+      export npm_config_userconfig=/tmp/.npmrc
+      pnpm publish --access public --no-git-checks --ignore-scripts
+    '
 }
 
+publish_mcp_registry() {
+  local arch url sha mode auth
+  arch="$(uname -m)"
+  case "${arch}" in
+    x86_64 | amd64)
+      url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+      sha="${MCP_PUBLISHER_SHA256_AMD64}"
+      ;;
+    aarch64 | arm64)
+      url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_arm64.tar.gz"
+      sha="${MCP_PUBLISHER_SHA256_ARM64}"
+      ;;
+    *)
+      echo "ERROR: Unsupported architecture '${arch}'." >&2
+      exit 1
+      ;;
+  esac
+  mode="publish"
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    mode="validate"
+  fi
+  auth="github-token"
+  if [[ "${mode}" == "publish" && -z "${MCP_GITHUB_TOKEN:-}" ]]; then
+    echo "ERROR: MCP_GITHUB_TOKEN (GitHub Classic PAT with read:org) is required for local MCP Registry publish." >&2
+    exit 4
+  fi
+  docker run --rm --restart=no \
+    --security-opt=no-new-privileges:true --cap-drop=ALL \
+    -u "${QA_UID}:${QA_GID}" \
+    -e HOME=/tmp -e MCP_PUB_URL="${url}" -e MCP_PUB_SHA="${sha}" \
+    -e MCP_MODE="${mode}" -e MCP_AUTH="${auth}" -e MCP_GITHUB_TOKEN="${MCP_GITHUB_TOKEN:-}" \
+    -v "${REPO_ROOT}:/app:ro" -w /app "${NODE_IMAGE}" \
+    sh -c 'set -eu; set +x; umask 077; curl -fsSL "$MCP_PUB_URL" -o /tmp/m.tgz; printf "%s  /tmp/m.tgz\n" "$MCP_PUB_SHA" | sha256sum -c - >/dev/null; tar -xzf /tmp/m.tgz -C /tmp mcp-publisher; /tmp/mcp-publisher validate /app/server.json; if [ "$MCP_MODE" = publish ]; then /tmp/mcp-publisher login github --token "$MCP_GITHUB_TOKEN" && /tmp/mcp-publisher publish /app/server.json; fi'
+}
+
+"${REPO_ROOT}/scripts/qa.sh" build
 verify_manifest_parity
+
 if [[ "${REGISTRY_ONLY}" != "true" ]]; then
   publish_npm
 fi
 if [[ "${PUBLISH_REGISTRY}" == "true" ]]; then
-  echo "INFO: Official MCP Registry publication uses mcp-publisher ${MCP_PUBLISHER_VERSION} (SHA-256 verified: amd64=${MCP_PUBLISHER_SHA256_AMD64}, arm64=${MCP_PUBLISHER_SHA256_ARM64})."
+  publish_mcp_registry
 fi
