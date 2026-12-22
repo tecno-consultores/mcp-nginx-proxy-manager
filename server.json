@@ -1,0 +1,72 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.tecno-consultores/mcp-nginx-proxy-manager",
+  "title": "Nginx Proxy Manager MCP (Zero-Trust Fleet & Safe Mode)",
+  "description": "Zero-trust standalone MCP server for Nginx Proxy Manager fleets over native REST API (/api). Read-only by default, multi-instance support, official docs grounding, TLS/security audit, and Hybrid Safe Mode.",
+  "version": "0.1.0",
+  "websiteUrl": "https://github.com/tecno-consultores/mcp-nginx-proxy-manager",
+  "repository": {
+    "url": "https://github.com/tecno-consultores/mcp-nginx-proxy-manager",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@sinfallas/mcp-nginx-proxy-manager",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        },
+        {
+          "type": "named",
+          "name": "--stdio"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "NPM_URL",
+          "description": "Admin URL of Nginx Proxy Manager (http:// or https://, e.g. http://127.0.0.1:81)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "NPM_EMAIL",
+          "description": "Email identity of the dedicated Nginx Proxy Manager user",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "NPM_PASSWORD",
+          "description": "Password of the dedicated Nginx Proxy Manager user",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "NPM_INVENTORY_FILE",
+          "description": "Optional chmod 0600 YAML/JSON multi-instance fleet inventory path",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "NPM_TOOLSET_PROFILE",
+          "description": "Scoped toolset profile: sre-ro (default), proxy-ops, tls-ops, or full",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "sre-ro"
+        },
+        {
+          "name": "NPM_ALLOW_WRITES",
+          "description": "Global mutation gate (false by default; also requires per-instance allow_writes: true)",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "false"
+        }
+      ]
+    }
+  ]
+}

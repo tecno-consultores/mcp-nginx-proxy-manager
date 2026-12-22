@@ -1,0 +1,1099 @@
+{
+  "npmVersion": "2.17.1",
+  "source": "https://github.com/NginxProxyManager/nginx-proxy-manager/tree/v2.17.1/backend/schema",
+  "operationCount": 70,
+  "operations": [
+    {
+      "operationId": "getAuditLogs",
+      "method": "GET",
+      "path": "/audit-log",
+      "summary": "Get Audit Logs",
+      "tags": [
+        "audit-log"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getAuditLog",
+      "method": "GET",
+      "path": "/audit-log/{id}",
+      "summary": "Get Audit Log Event",
+      "tags": [
+        "audit-log"
+      ],
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "Audit Log Event ID"
+        }
+      ]
+    },
+    {
+      "operationId": "health",
+      "method": "GET",
+      "path": "/",
+      "summary": "Returns the API health status",
+      "tags": [
+        "public"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getLogSources",
+      "method": "GET",
+      "path": "/logs/sources",
+      "summary": "Get available log sources",
+      "tags": [
+        "logs"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getLogTail",
+      "method": "GET",
+      "path": "/logs/tail",
+      "summary": "Get the last N lines of a log source",
+      "tags": [
+        "logs"
+      ],
+      "parameters": [
+        {
+          "name": "type",
+          "in": "query",
+          "required": true,
+          "description": "Which log source to read"
+        },
+        {
+          "name": "host_type",
+          "in": "query",
+          "required": false,
+          "description": "Required when type=host"
+        },
+        {
+          "name": "host_id",
+          "in": "query",
+          "required": false,
+          "description": "Required when type=host"
+        },
+        {
+          "name": "channel",
+          "in": "query",
+          "required": false,
+          "description": "Required when type=host - which log file to read (not to be confused with host_type=stream)"
+        },
+        {
+          "name": "lines",
+          "in": "query",
+          "required": false,
+          "description": "Number of lines to return from the end of the file"
+        },
+        {
+          "name": "level",
+          "in": "query",
+          "required": false,
+          "description": "Only applicable to type=system"
+        },
+        {
+          "name": "search",
+          "in": "query",
+          "required": false,
+          "description": "Case-insensitive plain-text search"
+        }
+      ]
+    },
+    {
+      "operationId": "getAccessLists",
+      "method": "GET",
+      "path": "/nginx/access-lists",
+      "summary": "Get all access lists",
+      "tags": [
+        "access-lists"
+      ],
+      "parameters": [
+        {
+          "name": "expand",
+          "in": "query",
+          "required": false,
+          "description": "Expansions"
+        }
+      ]
+    },
+    {
+      "operationId": "deleteAccessList",
+      "method": "DELETE",
+      "path": "/nginx/access-lists/{listID}",
+      "summary": "Delete a Access List",
+      "tags": [
+        "access-lists"
+      ],
+      "parameters": [
+        {
+          "name": "listID",
+          "in": "path",
+          "required": true,
+          "description": "Access List ID"
+        }
+      ]
+    },
+    {
+      "operationId": "getAccessList",
+      "method": "GET",
+      "path": "/nginx/access-lists/{listID}",
+      "summary": "Get a access List",
+      "tags": [
+        "access-lists"
+      ],
+      "parameters": [
+        {
+          "name": "listID",
+          "in": "path",
+          "required": true,
+          "description": "Access List ID"
+        }
+      ]
+    },
+    {
+      "operationId": "updateAccessList",
+      "method": "PUT",
+      "path": "/nginx/access-lists/{listID}",
+      "summary": "Update a Access List",
+      "tags": [
+        "access-lists"
+      ],
+      "parameters": [
+        {
+          "name": "listID",
+          "in": "path",
+          "required": true,
+          "description": "Access List ID"
+        }
+      ]
+    },
+    {
+      "operationId": "createAccessList",
+      "method": "POST",
+      "path": "/nginx/access-lists",
+      "summary": "Create a Access List",
+      "tags": [
+        "access-lists"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "deleteCertificate",
+      "method": "DELETE",
+      "path": "/nginx/certificates/{certID}",
+      "summary": "Delete a Certificate",
+      "tags": [
+        "certificates"
+      ],
+      "parameters": [
+        {
+          "name": "certID",
+          "in": "path",
+          "required": true,
+          "description": "Certificate ID"
+        }
+      ]
+    },
+    {
+      "operationId": "downloadCertificate",
+      "method": "GET",
+      "path": "/nginx/certificates/{certID}/download",
+      "summary": "Downloads a Certificate",
+      "tags": [
+        "certificates"
+      ],
+      "parameters": [
+        {
+          "name": "certID",
+          "in": "path",
+          "required": true,
+          "description": "Certificate ID"
+        }
+      ]
+    },
+    {
+      "operationId": "getCertificate",
+      "method": "GET",
+      "path": "/nginx/certificates/{certID}",
+      "summary": "Get a Certificate",
+      "tags": [
+        "certificates"
+      ],
+      "parameters": [
+        {
+          "name": "certID",
+          "in": "path",
+          "required": true,
+          "description": "Certificate ID"
+        }
+      ]
+    },
+    {
+      "operationId": "renewCertificate",
+      "method": "POST",
+      "path": "/nginx/certificates/{certID}/renew",
+      "summary": "Renews a Certificate",
+      "tags": [
+        "certificates"
+      ],
+      "parameters": [
+        {
+          "name": "certID",
+          "in": "path",
+          "required": true,
+          "description": "Certificate ID"
+        }
+      ]
+    },
+    {
+      "operationId": "uploadCertificate",
+      "method": "POST",
+      "path": "/nginx/certificates/{certID}/upload",
+      "summary": "Uploads a custom Certificate",
+      "tags": [
+        "certificates"
+      ],
+      "parameters": [
+        {
+          "name": "certID",
+          "in": "path",
+          "required": true,
+          "description": "Certificate ID"
+        }
+      ]
+    },
+    {
+      "operationId": "getDNSProviders",
+      "method": "GET",
+      "path": "/nginx/certificates/dns-providers",
+      "summary": "Get DNS Providers for Certificates",
+      "tags": [
+        "certificates"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getCertificates",
+      "method": "GET",
+      "path": "/nginx/certificates",
+      "summary": "Get all certificates",
+      "tags": [
+        "certificates"
+      ],
+      "parameters": [
+        {
+          "name": "expand",
+          "in": "query",
+          "required": false,
+          "description": "Expansions"
+        }
+      ]
+    },
+    {
+      "operationId": "createCertificate",
+      "method": "POST",
+      "path": "/nginx/certificates",
+      "summary": "Create a Certificate",
+      "tags": [
+        "certificates"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "testHttpReach",
+      "method": "POST",
+      "path": "/nginx/certificates/test-http",
+      "summary": "Test HTTP Reachability",
+      "tags": [
+        "certificates"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "validateCertificates",
+      "method": "POST",
+      "path": "/nginx/certificates/validate",
+      "summary": "Validates given Custom Certificates",
+      "tags": [
+        "certificates"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getDeadHosts",
+      "method": "GET",
+      "path": "/nginx/dead-hosts",
+      "summary": "Get all 404 hosts",
+      "tags": [
+        "404-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "expand",
+          "in": "query",
+          "required": false,
+          "description": "Expansions"
+        }
+      ]
+    },
+    {
+      "operationId": "deleteDeadHost",
+      "method": "DELETE",
+      "path": "/nginx/dead-hosts/{hostID}",
+      "summary": "Delete a 404 Host",
+      "tags": [
+        "404-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the 404 Host"
+        }
+      ]
+    },
+    {
+      "operationId": "disableDeadHost",
+      "method": "POST",
+      "path": "/nginx/dead-hosts/{hostID}/disable",
+      "summary": "Disable a 404 Host",
+      "tags": [
+        "404-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the 404 Host"
+        }
+      ]
+    },
+    {
+      "operationId": "enableDeadHost",
+      "method": "POST",
+      "path": "/nginx/dead-hosts/{hostID}/enable",
+      "summary": "Enable a 404 Host",
+      "tags": [
+        "404-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the 404 Host"
+        }
+      ]
+    },
+    {
+      "operationId": "getDeadHost",
+      "method": "GET",
+      "path": "/nginx/dead-hosts/{hostID}",
+      "summary": "Get a 404 Host",
+      "tags": [
+        "404-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the 404 Host"
+        }
+      ]
+    },
+    {
+      "operationId": "updateDeadHost",
+      "method": "PUT",
+      "path": "/nginx/dead-hosts/{hostID}",
+      "summary": "Update a 404 Host",
+      "tags": [
+        "404-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the 404 Host"
+        }
+      ]
+    },
+    {
+      "operationId": "create404Host",
+      "method": "POST",
+      "path": "/nginx/dead-hosts",
+      "summary": "Create a 404 Host",
+      "tags": [
+        "404-hosts"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getProxyHosts",
+      "method": "GET",
+      "path": "/nginx/proxy-hosts",
+      "summary": "Get all proxy hosts",
+      "tags": [
+        "proxy-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "expand",
+          "in": "query",
+          "required": false,
+          "description": "Expansions"
+        }
+      ]
+    },
+    {
+      "operationId": "deleteProxyHost",
+      "method": "DELETE",
+      "path": "/nginx/proxy-hosts/{hostID}",
+      "summary": "Delete a Proxy Host",
+      "tags": [
+        "proxy-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Proxy Host"
+        }
+      ]
+    },
+    {
+      "operationId": "disableProxyHost",
+      "method": "POST",
+      "path": "/nginx/proxy-hosts/{hostID}/disable",
+      "summary": "Disable a Proxy Host",
+      "tags": [
+        "proxy-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Proxy Host"
+        }
+      ]
+    },
+    {
+      "operationId": "enableProxyHost",
+      "method": "POST",
+      "path": "/nginx/proxy-hosts/{hostID}/enable",
+      "summary": "Enable a Proxy Host",
+      "tags": [
+        "proxy-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Proxy Host"
+        }
+      ]
+    },
+    {
+      "operationId": "getProxyHost",
+      "method": "GET",
+      "path": "/nginx/proxy-hosts/{hostID}",
+      "summary": "Get a Proxy Host",
+      "tags": [
+        "proxy-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Proxy Host"
+        }
+      ]
+    },
+    {
+      "operationId": "updateProxyHost",
+      "method": "PUT",
+      "path": "/nginx/proxy-hosts/{hostID}",
+      "summary": "Update a Proxy Host",
+      "tags": [
+        "proxy-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Proxy Host"
+        }
+      ]
+    },
+    {
+      "operationId": "createProxyHost",
+      "method": "POST",
+      "path": "/nginx/proxy-hosts",
+      "summary": "Create a Proxy Host",
+      "tags": [
+        "proxy-hosts"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getRedirectionHosts",
+      "method": "GET",
+      "path": "/nginx/redirection-hosts",
+      "summary": "Get all Redirection hosts",
+      "tags": [
+        "redirection-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "expand",
+          "in": "query",
+          "required": false,
+          "description": "Expansions"
+        }
+      ]
+    },
+    {
+      "operationId": "deleteRedirectionHost",
+      "method": "DELETE",
+      "path": "/nginx/redirection-hosts/{hostID}",
+      "summary": "Delete a Redirection Host",
+      "tags": [
+        "redirection-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Redirection Host"
+        }
+      ]
+    },
+    {
+      "operationId": "disableRedirectionHost",
+      "method": "POST",
+      "path": "/nginx/redirection-hosts/{hostID}/disable",
+      "summary": "Disable a Redirection Host",
+      "tags": [
+        "redirection-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Redirection Host"
+        }
+      ]
+    },
+    {
+      "operationId": "enableRedirectionHost",
+      "method": "POST",
+      "path": "/nginx/redirection-hosts/{hostID}/enable",
+      "summary": "Enable a Redirection Host",
+      "tags": [
+        "redirection-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Redirection Host"
+        }
+      ]
+    },
+    {
+      "operationId": "getRedirectionHost",
+      "method": "GET",
+      "path": "/nginx/redirection-hosts/{hostID}",
+      "summary": "Get a Redirection Host",
+      "tags": [
+        "redirection-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Redirection Host"
+        }
+      ]
+    },
+    {
+      "operationId": "updateRedirectionHost",
+      "method": "PUT",
+      "path": "/nginx/redirection-hosts/{hostID}",
+      "summary": "Update a Redirection Host",
+      "tags": [
+        "redirection-hosts"
+      ],
+      "parameters": [
+        {
+          "name": "hostID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Redirection Host"
+        }
+      ]
+    },
+    {
+      "operationId": "createRedirectionHost",
+      "method": "POST",
+      "path": "/nginx/redirection-hosts",
+      "summary": "Create a Redirection Host",
+      "tags": [
+        "redirection-hosts"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getStreams",
+      "method": "GET",
+      "path": "/nginx/streams",
+      "summary": "Get all streams",
+      "tags": [
+        "streams"
+      ],
+      "parameters": [
+        {
+          "name": "expand",
+          "in": "query",
+          "required": false,
+          "description": "Expansions"
+        }
+      ]
+    },
+    {
+      "operationId": "createStream",
+      "method": "POST",
+      "path": "/nginx/streams",
+      "summary": "Create a Stream",
+      "tags": [
+        "streams"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "deleteStream",
+      "method": "DELETE",
+      "path": "/nginx/streams/{streamID}",
+      "summary": "Delete a Stream",
+      "tags": [
+        "streams"
+      ],
+      "parameters": [
+        {
+          "name": "streamID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Stream"
+        }
+      ]
+    },
+    {
+      "operationId": "disableStream",
+      "method": "POST",
+      "path": "/nginx/streams/{streamID}/disable",
+      "summary": "Disable a Stream",
+      "tags": [
+        "streams"
+      ],
+      "parameters": [
+        {
+          "name": "streamID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Stream"
+        }
+      ]
+    },
+    {
+      "operationId": "enableStream",
+      "method": "POST",
+      "path": "/nginx/streams/{streamID}/enable",
+      "summary": "Enable a Stream",
+      "tags": [
+        "streams"
+      ],
+      "parameters": [
+        {
+          "name": "streamID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Stream"
+        }
+      ]
+    },
+    {
+      "operationId": "getStream",
+      "method": "GET",
+      "path": "/nginx/streams/{streamID}",
+      "summary": "Get a Stream",
+      "tags": [
+        "streams"
+      ],
+      "parameters": [
+        {
+          "name": "streamID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Stream"
+        }
+      ]
+    },
+    {
+      "operationId": "updateStream",
+      "method": "PUT",
+      "path": "/nginx/streams/{streamID}",
+      "summary": "Update a Stream",
+      "tags": [
+        "streams"
+      ],
+      "parameters": [
+        {
+          "name": "streamID",
+          "in": "path",
+          "required": true,
+          "description": "The ID of the Stream"
+        }
+      ]
+    },
+    {
+      "operationId": "reportsHosts",
+      "method": "GET",
+      "path": "/reports/hosts",
+      "summary": "Report on Host Statistics",
+      "tags": [
+        "reports"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "schema",
+      "method": "GET",
+      "path": "/schema",
+      "summary": "Returns this swagger API schema",
+      "tags": [
+        "public"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getSettings",
+      "method": "GET",
+      "path": "/settings",
+      "summary": "Get all settings",
+      "tags": [
+        "settings"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getSetting",
+      "method": "GET",
+      "path": "/settings/{settingID}",
+      "summary": "Get a setting",
+      "tags": [
+        "settings"
+      ],
+      "parameters": [
+        {
+          "name": "settingID",
+          "in": "path",
+          "required": true,
+          "description": "Setting ID"
+        }
+      ]
+    },
+    {
+      "operationId": "updateSetting",
+      "method": "PUT",
+      "path": "/settings/{settingID}",
+      "summary": "Update a setting",
+      "tags": [
+        "settings"
+      ],
+      "parameters": [
+        {
+          "name": "settingID",
+          "in": "path",
+          "required": true,
+          "description": "Setting ID"
+        }
+      ]
+    },
+    {
+      "operationId": "loginWith2FA",
+      "method": "POST",
+      "path": "/tokens/2fa",
+      "summary": "Verify 2FA code and get full token",
+      "tags": [
+        "tokens"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "refreshToken",
+      "method": "GET",
+      "path": "/tokens",
+      "summary": "Refresh your access token",
+      "tags": [
+        "tokens"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "requestToken",
+      "method": "POST",
+      "path": "/tokens",
+      "summary": "Request a new access token from credentials",
+      "tags": [
+        "tokens"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "getUsers",
+      "method": "GET",
+      "path": "/users",
+      "summary": "Get all users",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "expand",
+          "in": "query",
+          "required": false,
+          "description": "Expansions"
+        }
+      ]
+    },
+    {
+      "operationId": "createUser",
+      "method": "POST",
+      "path": "/users",
+      "summary": "Create a User",
+      "tags": [
+        "users"
+      ],
+      "parameters": []
+    },
+    {
+      "operationId": "regenUser2faCodes",
+      "method": "POST",
+      "path": "/users/{userID}/2fa/backup-codes",
+      "summary": "Regenerate 2FA backup codes",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID"
+        }
+      ]
+    },
+    {
+      "operationId": "disableUser2fa",
+      "method": "DELETE",
+      "path": "/users/{userID}/2fa",
+      "summary": "Disable 2fa for user",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID"
+        },
+        {
+          "name": "code",
+          "in": "query",
+          "required": true,
+          "description": "2fa Code"
+        }
+      ]
+    },
+    {
+      "operationId": "enableUser2fa",
+      "method": "POST",
+      "path": "/users/{userID}/2fa/enable",
+      "summary": "Verify code and enable 2FA",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID"
+        }
+      ]
+    },
+    {
+      "operationId": "getUser2faStatus",
+      "method": "GET",
+      "path": "/users/{userID}/2fa",
+      "summary": "Get user 2fa Status",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID"
+        }
+      ]
+    },
+    {
+      "operationId": "setupUser2fa",
+      "method": "POST",
+      "path": "/users/{userID}/2fa",
+      "summary": "Start 2FA setup, returns QR code URL",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID"
+        }
+      ]
+    },
+    {
+      "operationId": "updateUserAuth",
+      "method": "PUT",
+      "path": "/users/{userID}/auth",
+      "summary": "Update a User's Authentication",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID or 'me' for yourself"
+        }
+      ]
+    },
+    {
+      "operationId": "deleteUser",
+      "method": "DELETE",
+      "path": "/users/{userID}",
+      "summary": "Delete a User",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID"
+        }
+      ]
+    },
+    {
+      "operationId": "getUser",
+      "method": "GET",
+      "path": "/users/{userID}",
+      "summary": "Get a user",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID or 'me' for yourself"
+        }
+      ]
+    },
+    {
+      "operationId": "loginAsUser",
+      "method": "POST",
+      "path": "/users/{userID}/login",
+      "summary": "Login as this user",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID"
+        }
+      ]
+    },
+    {
+      "operationId": "updateUserPermissions",
+      "method": "PUT",
+      "path": "/users/{userID}/permissions",
+      "summary": "Update a User's Permissions",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID"
+        }
+      ]
+    },
+    {
+      "operationId": "updateUser",
+      "method": "PUT",
+      "path": "/users/{userID}",
+      "summary": "Update a User",
+      "tags": [
+        "users"
+      ],
+      "parameters": [
+        {
+          "name": "userID",
+          "in": "path",
+          "required": true,
+          "description": "User ID or 'me' for yourself"
+        }
+      ]
+    },
+    {
+      "operationId": "checkVersion",
+      "method": "GET",
+      "path": "/version/check",
+      "summary": "Returns any new version data from github",
+      "tags": [
+        "public"
+      ],
+      "parameters": []
+    }
+  ]
+}

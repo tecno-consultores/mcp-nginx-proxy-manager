@@ -1,0 +1,178 @@
+{
+  "$schema": "https://calm.finos.org/release/1.2/meta/calm.json",
+  "metadata": [
+    {
+      "qa-11x": {
+        "standard": "QA-11X v3.24",
+        "version": "0.1.0",
+        "project": "mcp-nginx-proxy-manager",
+        "tier": "enterprise",
+        "owner": "Tecno Consultores"
+      }
+    }
+  ],
+  "unique-id": "mcp-nginx-proxy-manager-architecture",
+  "name": "mcp-nginx-proxy-manager Zero-Trust Fleet Architecture (FINOS CALM)",
+  "description": "Declarative trust-boundary architecture for @sinfallas/mcp-nginx-proxy-manager (standalone MCP server over native Nginx Proxy Manager REST API /api with multi-instance fleet support, official nginxproxymanager.com docs grounding, Hybrid Safe Mode, S1-S8 guardrails, SARIF 2.1.0 export, and optional NVD CVE lookup).",
+  "nodes": [
+    {
+      "unique-id": "mcp-ai-client",
+      "node-type": "actor",
+      "name": "AI Coding Agent / MCP Client",
+      "description": "MCP-compatible client (Claude Code, Antigravity, Cursor, Gemini CLI, Codex, Hermes) connecting via local stdio or authenticated Stateless Streamable HTTP."
+    },
+    {
+      "unique-id": "mcp-npm-server",
+      "node-type": "service",
+      "name": "mcp-nginx-proxy-manager Runtime (@sinfallas/mcp-nginx-proxy-manager)",
+      "description": "Stateless TypeScript/Node >=20.19 MCP server and 9-subcommand CLI lifecycle manager with 4 scoped profiles (sre-ro default), S1-S8 guardrails, Hybrid Safe Mode HMAC planner, recursive fail-closed redaction, circuit breakers, OWASP OSHP headers, Prometheus RED + cert expiry metrics, and official docs grounding."
+    },
+    {
+      "unique-id": "local-fleet-inventory",
+      "node-type": "system",
+      "name": "Local Fleet Inventory, Signed Baselines & Optional Log Mount (0600)",
+      "description": "Operator-managed chmod 0600 YAML/JSON fleet inventory referencing credentials exclusively by env var names (*_env), optional 0600 Ed25519 golden drift snapshots, local 0600 SARIF 2.1.0 exports, and optional read-only Nginx log_dir fallback for NPM < 2.17."
+    },
+    {
+      "unique-id": "npm-fleet",
+      "node-type": "service",
+      "name": "Nginx Proxy Manager Fleet (/api, v2.11-v2.17+)",
+      "description": "Managed Nginx Proxy Manager instances accessed via native REST API (/api) over HTTP or HTTPS (with strict CA/TOFU SHA-256 pinning when HTTPS is used), single-flight JWT lifecycle, optional RFC 6238 TOTP 2FA, optional Cloudflare Access Service Tokens, and native v2.17+ log endpoints."
+    },
+    {
+      "unique-id": "npm-docs-portal",
+      "node-type": "system",
+      "name": "Official Nginx Proxy Manager Docs Portal (nginxproxymanager.com)",
+      "description": "Optional read-only HTTPS access to nginxproxymanager.com sitemap and VitePress pages protected by strict DNS/SSRF allowlists, 24h positive / 5m negative cache, offline curated index, and air-gap NPM_OFFLINE=true fail-closed guard."
+    },
+    {
+      "unique-id": "nvd-cve-feed",
+      "node-type": "system",
+      "name": "Opt-In NIST NVD v2.0 CVE Feed (Air-Gap Bypassable)",
+      "description": "Optional external HTTPS NVD v2.0 CPE lookup merged with bundled offline NPM/OpenResty CVE seed advisories; completely disabled when NPM_OFFLINE=true."
+    }
+  ],
+  "relationships": [
+    {
+      "unique-id": "rel-client-to-mcp",
+      "description": "MCP JSON-RPC over local stdio or Stateless Streamable HTTP protected by Static Bearer (>=32 chars), 0600 RBAC YAML, or local ES256/RS256 JWT with Host/CIDR allowlist and rate limits.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "mcp-ai-client" },
+          "destination": { "node": "mcp-npm-server" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-mcp-to-local-files",
+      "description": "Symlink-guarded 0600 reads of fleet inventory/RBAC/Ed25519 keys, bounded 500-line/50MiB log_dir reads on NPM <2.17, and 0600 writes of SARIF 2.1.0 / golden drift snapshots / audit NDJSON.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "mcp-npm-server" },
+          "destination": { "node": "local-fleet-inventory" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-mcp-to-npm",
+      "description": "Adaptive v2.11-v2.17+ REST calls (/api) over HTTP or HTTPS (strict CA/TOFU when HTTPS) with single-flight JWT refresh, per-instance circuit breaker, per-resource PUT merge mutex, and S1-S8 guardrails.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "mcp-npm-server" },
+          "destination": { "node": "npm-fleet" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-mcp-to-npm-docs",
+      "description": "HTTPS-only allowlisted read-only docs grounding against nginxproxymanager.com guarded by DNS non-private IP checks, 1 MiB body cap, and air-gap NPM_OFFLINE=true bypass.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "mcp-npm-server" },
+          "destination": { "node": "npm-docs-portal" }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-mcp-to-nvd",
+      "description": "Opt-in HTTPS read-only CVE lookup against services.nvd.nist.gov disabled completely when NPM_OFFLINE=true.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "mcp-npm-server" },
+          "destination": { "node": "nvd-cve-feed" }
+        }
+      }
+    }
+  ],
+  "controls": {
+    "rule-zero-and-secrets-guard": {
+      "enabled": true,
+      "description": "Enforce Rule Zero non-root ephemeral Docker QA, split-credential env-only inventory isolation, zero cleartext CLI secret flags, and fail-closed recursive exact-key redaction (SEC-06 / SEC-10).",
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "QA-11X-SEC-10",
+            "name": "Zero Cleartext Secrets and Fail-Closed Redaction",
+            "description": "Multi-instance inventories store only env var references (*_env); private keys, DNS provider credentials, passwords, TOTP seeds, backup codes, and JWTs are scrubbed recursively before leaving the server."
+          }
+        }
+      ],
+      "nodes": [
+        "mcp-npm-server",
+        "local-fleet-inventory",
+        "npm-fleet"
+      ],
+      "relationships": [
+        "rel-mcp-to-local-files",
+        "rel-mcp-to-npm"
+      ]
+    },
+    "hybrid-safe-mode-and-s1-s8-guardrails": {
+      "enabled": true,
+      "description": "Enforce read-only default, S1 protected domains + reverse dependency scan, non-overridable S7 self-account protection, /tokens oracle exclusion, independent opt-in latches (advanced_config, /users+/settings, cert private key export), and HMAC-signed Hybrid Safe Mode for destructive mutations.",
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "NPM-SAFEMODE-01",
+            "name": "Layered S1-S8 Guardrails and Hybrid Safe Mode",
+            "description": "Mutations require NPM_ALLOW_WRITES=true and per-instance allow_writes=true; destructive operations require HMAC-SHA256 signed plans (TTL<=300s), adaptive approval, and logical rollback."
+          }
+        }
+      ],
+      "nodes": [
+        "mcp-npm-server",
+        "npm-fleet"
+      ],
+      "relationships": [
+        "rel-mcp-to-npm"
+      ]
+    },
+    "external-ssrf-and-http-rbac-boundary": {
+      "enabled": true,
+      "description": "Enforce strict HTTPS-only DNS/SSRF allowlists on external fetches (nginxproxymanager.com, services.nvd.nist.gov), air-gap NPM_OFFLINE=true fail-closed gating, and authenticated Stateless Streamable HTTP with OWASP OSHP headers.",
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "QA-11X-SEC-09",
+            "name": "External SSRF Allowlist and HTTP RBAC/JWT Boundary",
+            "description": "Reject unapproved external destinations, private DNS answers for external docs/NVD lookups, untrusted HTTP hosts/CIDRs, and unauthenticated Streamable HTTP requests."
+          }
+        }
+      ],
+      "nodes": [
+        "mcp-ai-client",
+        "mcp-npm-server",
+        "npm-docs-portal",
+        "nvd-cve-feed"
+      ],
+      "relationships": [
+        "rel-client-to-mcp",
+        "rel-mcp-to-npm-docs",
+        "rel-mcp-to-nvd"
+      ]
+    }
+  }
+}
