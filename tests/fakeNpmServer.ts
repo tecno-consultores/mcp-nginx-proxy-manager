@@ -19,13 +19,48 @@ export class FakeNpmServer {
   private validToken = 'fake-jwt-initial-token';
   private expiredOnce = false;
   private remainingFailures: number;
+  private nextId = 10;
   readonly proxyHosts = new Map<number, Record<string, unknown>>();
+  readonly redirectionHosts = new Map<number, Record<string, unknown>>();
+  readonly deadHosts = new Map<number, Record<string, unknown>>();
+  readonly streams = new Map<number, Record<string, unknown>>();
+  readonly certificates = new Map<number, Record<string, unknown>>();
   readonly accessLists = new Map<number, Record<string, unknown>>();
+  readonly users = new Map<number, Record<string, unknown>>();
+  readonly settings = new Map<string, Record<string, unknown>>();
   readonly options: FakeNpmOptions;
 
   constructor(options: FakeNpmOptions = {}) {
     this.options = options;
     this.remainingFailures = options.failNextRequests ?? 0;
+    this.seedDefaults();
+  }
+
+  private seedDefaults(): void {
+    this.certificates.set(1, {
+      id: 1,
+      provider: 'letsencrypt',
+      nice_name: 'app.example.com',
+      domain_names: ['app.example.com', '*.sub.example.com'],
+      expires_on: '2026-12-30T00:00:00.000Z',
+      meta: { dns_provider_credentials: 'dns_cf_token=supersecret' },
+    });
+    this.certificates.set(2, {
+      id: 2,
+      provider: 'letsencrypt',
+      nice_name: 'npm.protected.local',
+      domain_names: ['npm.protected.local'],
+      expires_on: '2027-06-01T00:00:00.000Z',
+      meta: {},
+    });
+    this.accessLists.set(1, {
+      id: 1,
+      name: 'Internal Ops',
+      satisfy_any: false,
+      pass_auth: false,
+      items: [{ username: 'ops', password: 'secret-al-password' }],
+      clients: [{ address: '10.0.0.0/8', directive: 'allow' }],
+    });
     this.proxyHosts.set(1, {
       id: 1,
       created_on: '2026-01-01T00:00:00.000Z',
@@ -34,7 +69,7 @@ export class FakeNpmServer {
       forward_scheme: 'http',
       forward_host: '10.0.0.5',
       forward_port: 8080,
-      certificate_id: 0,
+      certificate_id: 1,
       ssl_forced: true,
       hsts_enabled: true,
       hsts_subdomains: false,
@@ -42,12 +77,61 @@ export class FakeNpmServer {
       block_exploits: true,
       caching_enabled: false,
       allow_websocket_upgrade: true,
-      access_list_id: 0,
+      access_list_id: 1,
       advanced_config: '',
       enabled: true,
       meta: {},
       locations: [],
     });
+    this.proxyHosts.set(2, {
+      id: 2,
+      domain_names: ['npm.protected.local'],
+      forward_scheme: 'http',
+      forward_host: '127.0.0.1',
+      forward_port: 81,
+      certificate_id: 2,
+      ssl_forced: true,
+      hsts_enabled: true,
+      http2_support: true,
+      block_exploits: true,
+      access_list_id: 1,
+      advanced_config: '',
+      enabled: true,
+      meta: {},
+      locations: [],
+    });
+    this.redirectionHosts.set(1, {
+      id: 1,
+      domain_names: ['old.example.com'],
+      forward_http_code: 301,
+      forward_scheme: 'https',
+      forward_domain_name: 'app.example.com',
+      preserve_path: true,
+      certificate_id: 1,
+      ssl_forced: true,
+      block_exploits: true,
+      enabled: true,
+    });
+    this.deadHosts.set(1, {
+      id: 1,
+      domain_names: ['dead.example.com'],
+      certificate_id: 1,
+      ssl_forced: true,
+      enabled: true,
+    });
+    this.streams.set(1, {
+      id: 1,
+      incoming_port: 5432,
+      forwarding_host: '10.0.0.20',
+      forwarding_port: 5432,
+      tcp_forwarding: true,
+      udp_forwarding: false,
+      certificate_id: 1,
+      enabled: true,
+    });
+    this.users.set(1, { id: 1, email: 'agent@example.com', name: 'MCP Agent', roles: ['admin'] });
+    this.users.set(2, { id: 2, email: 'other@example.com', name: 'Other User', roles: [] });
+    this.settings.set('default-site', { id: 'default-site', name: 'Default Site', value: '404' });
   }
 
   createFetch(): typeof fetch {
@@ -139,16 +223,44 @@ export class FakeNpmServer {
   }
 
   private routeAuthenticated(method: string, url: URL, rawBody: unknown): Response {
-    if (url.pathname === '/api/' && method === 'GET') {
+    const p = url.pathname;
+    if (p === '/api/' && method === 'GET') {
+      return this.jsonResponse(
+        { status: 'OK', version: this.options.version ?? { major: 2, minor: 17, revision: 1 } },
+        200
+      );
+    }
+    if (p === '/api/schema' && method === 'GET') {
       return this.jsonResponse(
         {
-          status: 'OK',
-          version: this.options.version ?? { major: 2, minor: 17, revision: 1 },
+          openapi: '3.0.0',
+          paths: {
+            '/nginx/proxy-hosts': {
+              get: { summary: 'List all proxy hosts', tags: ['proxy-hosts'] },
+            },
+          },
         },
         200
       );
     }
-    if (url.pathname === '/api/logs/sources' && method === 'GET') {
+    if (p === '/api/reports/hosts' && method === 'GET') {
+      return this.jsonResponse(
+        {
+          proxy: this.proxyHosts.size,
+          redirection: this.redirectionHosts.size,
+          stream: this.streams.size,
+          dead: this.deadHosts.size,
+        },
+        200
+      );
+    }
+    if (p === '/api/audit-log' && method === 'GET') {
+      return this.jsonResponse(
+        [{ id: 1, action: 'created', object_type: 'proxy-host', object_id: 1 }],
+        200
+      );
+    }
+    if (p === '/api/logs/sources' && method === 'GET') {
       return this.jsonResponse(
         {
           system: { label: 'System' },
@@ -158,7 +270,7 @@ export class FakeNpmServer {
         200
       );
     }
-    if (url.pathname === '/api/logs/tail' && method === 'GET') {
+    if (p === '/api/logs/tail' && method === 'GET') {
       return this.jsonResponse(
         {
           lines: [`line for ${url.searchParams.get('type')}`],
@@ -169,32 +281,137 @@ export class FakeNpmServer {
         200
       );
     }
-    const hostMatch = /^\/api\/nginx\/proxy-hosts\/(\d+)$/.exec(url.pathname);
-    if (hostMatch) {
-      const id = Number(hostMatch[1]);
-      if (method === 'GET') {
-        const item = this.proxyHosts.get(id);
-        return item
-          ? this.jsonResponse(item, 200)
-          : this.jsonResponse({ error: { message: 'Not found' } }, 404);
+    if (p === '/api/nginx/certificates/dns-providers' && method === 'GET') {
+      return this.jsonResponse(
+        [
+          {
+            id: 'cloudflare',
+            name: 'Cloudflare',
+            credentials: 'dns_cloudflare_api_token = <token>',
+          },
+        ],
+        200
+      );
+    }
+    if (p === '/api/nginx/certificates/test-http' && method === 'POST') {
+      return this.jsonResponse({ 'app.example.com': 'ok' }, 200);
+    }
+    const certAction = /^\/api\/nginx\/certificates\/(\d+)\/(renew|download)$/.exec(p);
+    if (certAction) {
+      const id = Number(certAction[1]);
+      const cert = this.certificates.get(id);
+      if (!cert) return this.jsonResponse({ error: { message: 'Not found' } }, 404);
+      if (certAction[2] === 'download') {
+        return this.jsonResponse(
+          { certificate_key: 'SECRET-KEY', certificate: 'PUBLIC-CERT' },
+          200
+        );
       }
+      return this.jsonResponse({ ...cert, expires_on: '2027-03-30T00:00:00.000Z' }, 200);
+    }
+    if (p === '/api/settings' && method === 'GET') {
+      return this.jsonResponse([...this.settings.values()], 200);
+    }
+    const setMatch = /^\/api\/settings\/([a-z0-9-]+)$/.exec(p);
+    if (setMatch) {
+      const key = setMatch[1]!;
       if (method === 'PUT') {
         const body = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as Record<
           string,
           unknown
         >;
-        if ('created_on' in body || 'id' in body) {
-          return this.jsonResponse({ error: { message: 'additionalProperties not allowed' } }, 400);
-        }
-        const updated = { ...(this.proxyHosts.get(id) ?? {}), ...body, id };
-        this.proxyHosts.set(id, updated);
+        const updated = { ...(this.settings.get(key) ?? { id: key }), ...body };
+        this.settings.set(key, updated);
         return this.jsonResponse(updated, 200);
       }
-      if (method === 'DELETE') {
-        this.proxyHosts.delete(id);
+      const val = this.settings.get(key);
+      return val
+        ? this.jsonResponse(val, 200)
+        : this.jsonResponse({ error: { message: 'Not found' } }, 404);
+    }
+    const userMatch = /^\/api\/users\/(\d+)$/.exec(p);
+    if (userMatch) {
+      const id = Number(userMatch[1]);
+      const u = this.users.get(id);
+      if (!u) return this.jsonResponse({ error: { message: 'Not found' } }, 404);
+      if (method === 'PUT') {
+        const body = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as Record<
+          string,
+          unknown
+        >;
+        const updated = { ...u, ...body };
+        this.users.set(id, updated);
+        return this.jsonResponse(updated, 200);
+      }
+      return this.jsonResponse(u, 200);
+    }
+
+    const stores: Record<string, Map<number, Record<string, unknown>>> = {
+      'proxy-hosts': this.proxyHosts,
+      'redirection-hosts': this.redirectionHosts,
+      'dead-hosts': this.deadHosts,
+      streams: this.streams,
+      certificates: this.certificates,
+      'access-lists': this.accessLists,
+    };
+
+    for (const [resName, store] of Object.entries(stores)) {
+      if (p === `/api/nginx/${resName}`) {
+        if (method === 'GET') return this.jsonResponse([...store.values()], 200);
+        if (method === 'POST') {
+          const body = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as Record<
+            string,
+            unknown
+          >;
+          const id = (this.nextId += 1);
+          const created = { id, enabled: true, ...body };
+          store.set(id, created);
+          return this.jsonResponse(created, 201);
+        }
+      }
+      if (!p.startsWith(`/api/nginx/${resName}/`)) continue;
+      const tailParts = p.slice(`/api/nginx/${resName}/`.length).split('/');
+      const id = Number(tailParts[0]);
+      if (!Number.isInteger(id) || id < 1) continue;
+      if (
+        tailParts.length === 2 &&
+        method === 'POST' &&
+        (tailParts[1] === 'enable' || tailParts[1] === 'disable')
+      ) {
+        const existing = store.get(id);
+        if (!existing) return this.jsonResponse({ error: { message: 'Not found' } }, 404);
+        existing.enabled = tailParts[1] === 'enable';
         return this.jsonResponse(true, 200);
       }
+      if (tailParts.length === 1) {
+        if (method === 'GET') {
+          const item = store.get(id);
+          return item
+            ? this.jsonResponse(item, 200)
+            : this.jsonResponse({ error: { message: 'Not found' } }, 404);
+        }
+        if (method === 'PUT') {
+          const body = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as Record<
+            string,
+            unknown
+          >;
+          if ('created_on' in body || 'id' in body) {
+            return this.jsonResponse(
+              { error: { message: 'additionalProperties not allowed' } },
+              400
+            );
+          }
+          const updated = { ...(store.get(id) ?? {}), ...body, id };
+          store.set(id, updated);
+          return this.jsonResponse(updated, 200);
+        }
+        if (method === 'DELETE') {
+          store.delete(id);
+          return this.jsonResponse(true, 200);
+        }
+      }
     }
+
     return this.jsonResponse({ error: { message: 'Not found' } }, 404);
   }
 

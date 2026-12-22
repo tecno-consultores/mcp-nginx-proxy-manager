@@ -29,6 +29,21 @@ export {
   NpmValidationError,
 } from './security/errors.js';
 export { assertSecureFile, readSecureTextFile } from './security/fileGuard.js';
+export {
+  ACCOUNT_PATH_PREFIXES,
+  GuardrailRefusalError,
+  HOST_FAMILIES,
+  assertAccountMutationAllowed,
+  assertAdvancedConfigAllowed,
+  assertCertExportAllowed,
+  assertNotSelfAccount,
+  assertNotTokenOracle,
+  assertProtectedDependentsClear,
+  assertProtectedDomainsClear,
+  assertWriteGates,
+  isAccountOrSettingsPath,
+  matchedProtectedDomains,
+} from './security/guardrails.js';
 export { isBlockedNonPublicIp } from './security/ipCidr.js';
 export {
   REDACTED,
@@ -60,7 +75,7 @@ export {
   validateSettingId,
 } from './security/validators.js';
 export { InstanceCircuitBreaker, type CircuitState } from './client/circuitBreaker.js';
-export { NpmClient, verifyCertPin } from './client/npmClient.js';
+export { NpmClient, buildTlsDispatcher, verifyCertPin } from './client/npmClient.js';
 export { decodeBase32, generateTotpCode } from './client/totp.js';
 export {
   UPDATE_FIELDS,
@@ -79,4 +94,42 @@ export {
   listLocalLogFiles,
   readLocalProxyHostLogs,
 } from './logs/nginxLogReader.js';
+export {
+  canonicalizeNpmSnapshot,
+  diffNpmConfig,
+  saveGoldenSnapshot0600,
+} from './services/configDiff.js';
+export { OFFLINE_NPM_CVE_CATALOG, checkNpmCves, isVersionLessThan } from './services/cveMatcher.js';
+export {
+  auditExpiringCertificates,
+  createProxyHostWithLetsEncrypt,
+  domainMatchesList,
+  findHostByDomain,
+  verifyTlsDeployment,
+} from './services/diagnose.js';
+export {
+  DOCS_INDEX_TTL_MS,
+  DOCS_NEGATIVE_TTL_MS,
+  DocsIndexCache,
+  OFFLINE_NPM_DOCS_INDEX,
+  extractReadableDocText,
+  getNpmDocTopic,
+  loadPinnedApiEntries,
+  parseSitemapUrls,
+  searchNpmDocs,
+} from './services/docsGrounding.js';
+export {
+  HybridSafeModePlanner,
+  MAX_PLAN_TTL_SECONDS,
+  executeWithRollback,
+} from './services/safeMode.js';
+export { buildSarif210Report, exportComplianceSarif0600 } from './services/sarifExport.js';
+export { evaluateAuditSnapshot, runNpmSecurityAudit } from './services/securityAudit.js';
+export { createNpmMcpServer } from './server/mcpServer.js';
+export {
+  ToolOutputEnvelopeSchema,
+  buildDualToolResult,
+  buildExceptionToolResult,
+} from './server/outputEnvelope.js';
+export { isToolVisible, matchesAnyGlob } from './server/toolProfiles.js';
 export { formatHelpText, formatInventoryTemplate, runCli } from './cli.js';

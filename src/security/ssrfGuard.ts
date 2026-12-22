@@ -25,8 +25,8 @@ export interface ExternalFetchOptions {
   readonly maxRedirects?: number;
   readonly offline?: boolean;
   readonly allowedRedirectValidator?: (rawUrl: string) => URL;
-  readonly fetchFn?: typeof fetch;
-  readonly dnsLookupFn?: DnsLookupAllFn;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly dnsLookupFn?: DnsLookupAllFn | undefined;
 }
 
 export interface ExternalFetchResponse {

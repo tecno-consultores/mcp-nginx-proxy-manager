@@ -30,12 +30,12 @@
 
 | REQ-ID | Priority | Status | Implementation | Verification Test | Notes |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| REQ-011 | MUST | PENDING | TBD | TBD | Layered S1–S8 guardrails + anti-bypass matrix |
-| REQ-012 | MUST | PENDING | TBD | TBD | Hybrid Safe Mode HMAC planner + adaptive approval + rollback |
-| REQ-013 | MUST | PENDING | TBD | TBD | `nginxproxymanager.com` + `/api/schema` docs grounding |
-| REQ-014 | MUST | PENDING | TBD | TBD | Curated tool catalog, 4 profiles, globs, MCP annotations |
-| REQ-015 | MUST | PENDING | TBD | TBD | Domain lookup, expiring certs, live TLS probe, LE 1-shot |
-| REQ-016 | MUST | PENDING | TBD | TBD | 20-control NPM security posture audit |
-| REQ-017 | MUST | PENDING | TBD | TBD | Canonical JSON drift diff + SHA-256/Ed25519 |
-| REQ-018 | MUST | PENDING | TBD | TBD | Offline + NVD v2.0 CVE matcher + 0600 SARIF 2.1.0 |
-| REQ-019 | MUST | PENDING | TBD | TBD | `npm://` resources, `sop_*` prompts, SDK `InMemoryTransport` |
+| REQ-011 | MUST | PASS | `src/security/guardrails.ts:1-278` | `tests/security/guardrailsAndSafeMode.test.ts:34-156` | Layered S1–S8 guardrails + D13 `/tokens` exclusion + reverse dep scan |
+| REQ-012 | MUST | PASS | `src/services/safeMode.ts:1-214`, `src/tools/mutationTools.ts:554-750` | `tests/security/guardrailsAndSafeMode.test.ts:158-264`, `tests/protocol/mcpServer.test.ts:434-760` | Hybrid Safe Mode HMAC planner (`TTL <= 300s`), anti-replay nonce, rollback |
+| REQ-013 | MUST | PASS | `src/services/docsGrounding.ts:1-578` | `tests/unit/docsGrounding.test.ts:19-182` | `nginxproxymanager.com` sitemap/HTML + `/api/schema` + 24h/5m cache |
+| REQ-014 | MUST | PASS | `src/server/toolProfiles.ts:1-95`, `src/server/outputEnvelope.ts:1-60`, `src/server/mcpServer.ts:1-144`, `src/tools/readTools.ts:1-619`, `src/tools/mutationTools.ts:1-787` | `tests/protocol/mcpServer.test.ts:56-760` | 39 curated tools, 4 profiles (`sre-ro` 24 RO), globs, MCP annotations |
+| REQ-015 | MUST | PASS | `src/services/diagnose.ts:1-479` | `tests/unit/diagnoseAndSecOps.test.ts:54-292` | Domain lookup, expiring certs `used_by`, live TLS probe, LE 1-shot |
+| REQ-016 | MUST | PASS | `src/services/securityAudit.ts:1-399` | `tests/unit/diagnoseAndSecOps.test.ts:294-354` | 20 deterministic NPM hardening checks (`NPM-SEC-001..020`) |
+| REQ-017 | MUST | PASS | `src/services/configDiff.ts:1-190` | `tests/unit/diagnoseAndSecOps.test.ts:356-416` | Canonical JSON drift diff + SHA-256 + detached Ed25519 verification |
+| REQ-018 | MUST | PASS | `src/services/cveMatcher.ts:1-152`, `src/services/sarifExport.ts:1-101` | `tests/unit/diagnoseAndSecOps.test.ts:346-354,418-482` | Offline + opt-in NVD v2.0 CVE matcher + 0600 SARIF 2.1.0 + `.sha256` |
+| REQ-019 | MUST | PASS | `src/resources/npmResources.ts:1-113`, `src/prompts/npmPrompts.ts:1-130`, `src/server/mcpServer.ts:116-144` | `tests/protocol/mcpServer.test.ts:96-286` | 4 `npm://` resources, 4 `sop_*` prompts, verified over `InMemoryTransport` |
