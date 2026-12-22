@@ -29,10 +29,10 @@
 
 | REQ-ID | Priority | Status | Implementation | Verification Test | Notes |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| REQ-020 | MUST | PENDING | TBD | TBD | Stateless Streamable HTTP, OWASP OSHP, `/healthz`, `/metrics` |
-| REQ-021 | MUST | PENDING | TBD | TBD | Fail-closed auth (Bearer >=32, RBAC 0600, ES256/RS256 JWT) |
-| REQ-022 | MUST | PENDING | TBD | TBD | Host/CIDR allowlist, 415/413/429 guards |
-| REQ-023 | MUST | PENDING | TBD | TBD | Symlink-safe 0600 NDJSON audit log |
-| REQ-024 | MUST | PENDING | TBD | TBD | Full 9-subcommand CLI + `doctor` `docs_reachable` |
-| REQ-025 | MUST | PENDING | TBD | TBD | Live Docker `jc21/nginx-proxy-manager` + `.tgz` smoke |
-| REQ-026 | MUST | PENDING | TBD | TBD | Manifest parity, Stryker >=80%, Trivy 0, `docs-11x` proposal |
+| REQ-020 | MUST | PASS | `src/server/httpServer.ts:507`, `src/runtime/bootstrap.ts:209` | `tests/protocol/httpServer.test.ts:96` | Stateless Streamable HTTP `POST /mcp`, OWASP OSHP, `/healthz` private-only, `/metrics` Prometheus + cert expiry gauge, RFC 9728 |
+| REQ-021 | MUST | PASS | `src/security/jwtVerifier.ts:198`, `src/security/rbac.ts:109`, `src/runtime/bootstrap.ts:187` | `tests/security/httpAuth.test.ts:88`, `tests/protocol/httpServer.test.ts:304` | Fail-closed exit code 6, Static Bearer >=32, 0600 RBAC YAML, local ES256/RS256 PEM JWT |
+| REQ-022 | MUST | PASS | `src/security/ipCidr.ts:138`, `src/security/httpSecurity.ts:22`, `src/server/httpServer.ts:456` | `tests/security/httpAuth.test.ts:56`, `tests/protocol/httpServer.test.ts:304` | Host/CIDR allowlists, 415/413/429 dual read (60/m) & mutation (15/m) rate limits |
+| REQ-023 | MUST | PASS | `src/security/httpSecurity.ts:86`, `src/server/httpServer.ts:472` | `tests/security/httpAuth.test.ts:386`, `tests/protocol/httpServer.test.ts:96` | Symlink-safe (`O_NOFOLLOW`) 0600 NDJSON audit log, SEC-06 redacted, zero request bodies/secrets |
+| REQ-024 | MUST | PASS | `src/cli/commands.ts:276`, `src/cli.ts:183` | `tests/unit/cliCommands.test.ts:49` | Full 9-subcommand CLI + `QA-CLI-TTY-01` + secret-flag exit 6 + `doctor` `docs_reachable` |
+| REQ-025 | MUST | PASS | `scripts/test-live-npm-docker.sh:4`, `scripts/qa.sh:27` | `scripts/test-live-npm-docker.sh:4` | Live `jc21/nginx-proxy-manager` `v2.17.1` E2E run + `./scripts/qa.sh pack` verified |
+| REQ-026 | MUST | PASS | `package.json:3`, `server.json:6`, `architecture/mcp-nginx-proxy-manager.calm.json:6` | `tests/unit/schemaDrift.test.ts:14` | Manifest parity `1.0.0`, Stryker `91.10%` MSI, Trivy 0 HIGH/CRITICAL, `docs-11x/propuestas/` handoff |

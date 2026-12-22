@@ -3,7 +3,7 @@
   "name": "io.github.tecno-consultores/mcp-nginx-proxy-manager",
   "title": "Nginx Proxy Manager MCP (Zero-Trust Fleet & Safe Mode)",
   "description": "Zero-trust standalone MCP server for Nginx Proxy Manager fleets over native REST API (/api). Read-only by default, multi-instance support, official docs grounding, TLS/security audit, and Hybrid Safe Mode.",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "websiteUrl": "https://github.com/tecno-consultores/mcp-nginx-proxy-manager",
   "repository": {
     "url": "https://github.com/tecno-consultores/mcp-nginx-proxy-manager",
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "@sinfallas/mcp-nginx-proxy-manager",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "transport": {
         "type": "stdio"
       },

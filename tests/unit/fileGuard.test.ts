@@ -32,33 +32,40 @@ describe('REQ-002: Secure File Guard (0600 & Anti-Symlink)', () => {
   });
 
   it('REQ-002 rejects missing files, directories, symlinks, wide perms, and oversized files with exit code 6', () => {
+    const expectSecCode = (fn: () => unknown, code: string, msgRe: RegExp) => {
+      try {
+        fn();
+        expect.unreachable(`expected ${code}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(NpmSecurityError);
+        const sec = err as NpmSecurityError;
+        expect(sec.code).toBe(code);
+        expect(sec.exitCode).toBe(EXIT_SECURITY);
+        expect(sec.message).toMatch(msgRe);
+      }
+    };
+
     const dir = makeTempDir();
     const missing = path.join(dir, 'nope.yaml');
-    expect(() => assertSecureFile(missing)).toThrow(NpmSecurityError);
-
-    expect(() => assertSecureFile(dir)).toThrow(NpmSecurityError);
+    expectSecCode(() => assertSecureFile(missing), 'FILE_NOT_FOUND', /does not exist/);
+    expectSecCode(() => assertSecureFile(dir), 'NOT_A_FILE', /not a regular file/);
 
     const real = path.join(dir, 'real.yaml');
     fs.writeFileSync(real, 'x', { mode: 0o600 });
     const link = path.join(dir, 'link.yaml');
     fs.symlinkSync(real, link);
-    try {
-      assertSecureFile(link);
-      expect.unreachable('symlink must fail');
-    } catch (err) {
-      expect(err).toBeInstanceOf(NpmSecurityError);
-      expect((err as NpmSecurityError).code).toBe('SYMLINK_BLOCKED');
-      expect((err as NpmSecurityError).exitCode).toBe(EXIT_SECURITY);
-    }
+    expectSecCode(() => assertSecureFile(link), 'SYMLINK_BLOCKED', /Refusing symlink/);
 
     const wide = path.join(dir, 'wide.yaml');
     fs.writeFileSync(wide, 'x', { mode: 0o640 });
     fs.chmodSync(wide, 0o640);
-    expect(() => assertSecureFile(wide)).toThrow(/0600/);
+    expectSecCode(() => assertSecureFile(wide), 'INSECURE_FILE_MODE', /0640.*0600/);
 
     const big = path.join(dir, 'big.yaml');
     fs.writeFileSync(big, 'abcdef', { mode: 0o600 });
-    expect(() => assertSecureFile(big, 3)).toThrow(/maximum size/);
+    // Exact boundary size === maxBytes passes; size === maxBytes + 1 rejected with FILE_TOO_LARGE
+    expect(assertSecureFile(big, 6)).toBe(path.resolve(big));
+    expectSecCode(() => assertSecureFile(big, 5), 'FILE_TOO_LARGE', /maximum size/);
 
     // Parent directory symlink escape
     const realSub = path.join(dir, 'realsub');
@@ -67,6 +74,10 @@ describe('REQ-002: Secure File Guard (0600 & Anti-Symlink)', () => {
     fs.writeFileSync(inner, 'ok', { mode: 0o600 });
     const linkDir = path.join(dir, 'linksub');
     fs.symlinkSync(realSub, linkDir);
-    expect(() => assertSecureFile(path.join(linkDir, 'inv.yaml'))).toThrow(/symlink/);
+    expectSecCode(
+      () => assertSecureFile(path.join(linkDir, 'inv.yaml')),
+      'SYMLINK_BLOCKED',
+      /Parent directory contains a symlink/
+    );
   });
 });

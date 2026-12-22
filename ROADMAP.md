@@ -12,6 +12,6 @@
 - [x] Official docs grounding (`https://nginxproxymanager.com/` + `/api/schema`: `npm_search_docs`, `npm_get_doc_topic`, `sop_npm_docs_grounding`).
 - [x] SecOps & SRE suite (`npm_audit_security`, `npm_diff_config` SHA-256/Ed25519, `npm_check_cves` offline + NVD v2.0, `npm_export_compliance_sarif`, `npm_verify_tls_deployment`, MCP Resources & Prompts).
 
-## Wave 3 (`v1.0.0` GA) — Hardened Streamable HTTP, Full 9-Subcommand CLI, Live Docker Integration & Release
-- [ ] `SPEC-V030` (Stateless Streamable HTTP `POST /mcp`, Bearer/RBAC/JWT, OWASP OSHP, `/healthz`, Prometheus `/metrics`, NDJSON `0600` audit log, 9-subcommand CLI).
-- [ ] Live Docker `jc21/nginx-proxy-manager` integration suite + read-only smoke test + Stryker `MSI >= 80%` + Trivy `0` HIGH/CRITICAL + npmjs & Official MCP Registry publication + `docs-11x/propuestas/` handoff.
+## Wave 3 (`v1.0.0` GA) — Hardened Streamable HTTP, Full 9-Subcommand CLI, Live Docker Integration & Release *(Certified)*
+- [x] `SPEC-V030` (Stateless Streamable HTTP `POST /mcp`, Bearer/RBAC/JWT, OWASP OSHP, `/healthz`, Prometheus `/metrics`, NDJSON `0600` audit log, 9-subcommand CLI).
+- [x] Live Docker `jc21/nginx-proxy-manager` `v2.17.1` integration verification + Stryker `MSI >= 80%` + Trivy `0` HIGH/CRITICAL + `publicar-mcp.sh --dry-run` parity + `docs-11x/propuestas/` handoff proposal.

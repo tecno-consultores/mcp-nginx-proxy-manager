@@ -3,7 +3,27 @@
 // Copyright (C) 2026 Tecno Consultores
 
 import { fileURLToPath } from 'node:url';
+import {
+  CLI_SUBCOMMANDS,
+  formatInventoryTemplate,
+  getFlagValue,
+  runCompletionCommand,
+  runDoctorCommand,
+  runExportComplianceCommand,
+  runInitInventoryCommand,
+  runInstallSkillCommand,
+  runMcpConfigCommand,
+  runUninstallCommand,
+  runUpgradeCommand,
+  type CliAsyncDeps,
+} from './cli/commands.js';
 import { loadRuntimeConfig } from './config/inventory.js';
+import {
+  loadHttpServerConfigFromEnv,
+  startMcpRuntime,
+  type RunningMcpRuntime,
+  type StartRuntimeOptions,
+} from './runtime/bootstrap.js';
 import {
   EXIT_CONFIG,
   EXIT_OK,
@@ -11,7 +31,10 @@ import {
   EXIT_SECURITY,
   NpmMcpError,
 } from './security/errors.js';
+import { assertHttpAuthConfigured } from './security/rbac.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from './version.js';
+
+export { CLI_SUBCOMMANDS, formatInventoryTemplate };
 
 const FORBIDDEN_SECRET_FLAGS = new Set([
   '--password',
@@ -30,6 +53,8 @@ export interface CliIo {
   readonly stderr: (line: string) => void;
   readonly isTTY: boolean;
   readonly env: Readonly<Record<string, string | undefined>>;
+  readonly deps?: CliAsyncDeps;
+  readonly startRuntime?: (opts: StartRuntimeOptions) => Promise<RunningMcpRuntime>;
 }
 
 export function formatHelpText(): string {
@@ -42,26 +67,17 @@ export function formatHelpText(): string {
     '  mcp-nginx-proxy-manager <command> [options]',
     '',
     'Commands:',
-    '  serve [--stdio | --http] [--check]  Start MCP server or validate configuration',
-    '  doctor                              Validate environment, inventory 0600 & guardrails',
-    '  init-inventory                      Print split-credential 0600 YAML template',
-    '  --version                           Print package version',
-    '  --help                              Show this help message',
-  ].join('\n');
-}
-
-export function formatInventoryTemplate(): string {
-  return [
-    '# chmod 0600 npm-fleet.yaml — store only *_env variable names, never cleartext secrets',
-    'default_instance: homelab',
-    'instances:',
-    '  homelab:',
-    '    url: http://127.0.0.1:81',
-    '    email: agent@example.com',
-    '    password_env: NPM_HOMELAB_PASSWORD',
-    '    allow_writes: false',
-    '    protected_domains:',
-    '      - npm.example.com',
+    '  serve [--stdio | --http] [--host <ip>] [--port <n>] [--check]  Start MCP server or check config',
+    '  doctor [--live] [--offline]                                    Validate config, 0600 files & probes',
+    '  init-inventory [--output <path>]                               Print or write 0600 YAML template',
+    '  install-skill [--dir <path>]                                   Install bundled <20 KB SKILL.md',
+    '  mcp-config (print-config)                                      Print zero-trust MCP client JSON',
+    '  export-compliance --output-dir <dir> [--offline-baseline]      Export 0600 SARIF 2.1.0 + .sha256',
+    '  upgrade                                                        Show safe upgrade commands',
+    '  uninstall                                                      Show clean uninstall instructions',
+    '  completion [bash|zsh|fish]                                     Generate shell completion script',
+    '  --version                                                      Print package version',
+    '  --help                                                         Show this help message',
   ].join('\n');
 }
 
@@ -79,27 +95,7 @@ function assertNoSecretFlags(args: readonly string[]): void {
   }
 }
 
-function runDoctor(io: CliIo): number {
-  const cfg = loadRuntimeConfig(io.env);
-  io.stdout(
-    JSON.stringify(
-      {
-        status: 'ok',
-        version: PACKAGE_VERSION,
-        default_instance: cfg.defaultInstanceId,
-        instance_count: cfg.instances.size,
-        toolset_profile: cfg.toolsetProfile,
-        allow_writes: cfg.allowWrites,
-        offline: cfg.offline,
-      },
-      null,
-      2
-    )
-  );
-  return EXIT_OK;
-}
-
-function handleStaticCommand(cmd: string, io: CliIo): number | null {
+function handleStaticSyncCommand(cmd: string, args: readonly string[], io: CliIo): number | null {
   if (VERSION_COMMANDS.has(cmd)) {
     io.stdout(PACKAGE_VERSION);
     return EXIT_OK;
@@ -108,22 +104,83 @@ function handleStaticCommand(cmd: string, io: CliIo): number | null {
     io.stdout(formatHelpText());
     return EXIT_OK;
   }
-  if (cmd === 'init-inventory') {
-    io.stdout(formatInventoryTemplate());
-    return EXIT_OK;
-  }
-  return null;
+  const syncMap: Readonly<Record<string, () => number>> = {
+    'init-inventory': () => runInitInventoryCommand(args, io),
+    'install-skill': () => runInstallSkillCommand(args, io),
+    'mcp-config': () => runMcpConfigCommand(io),
+    'print-config': () => runMcpConfigCommand(io),
+    upgrade: () => runUpgradeCommand(io),
+    uninstall: () => runUninstallCommand(io),
+    completion: () => runCompletionCommand(args, io),
+  };
+  const fn = syncMap[cmd];
+  return fn ? fn() : null;
 }
 
-function dispatchCommand(cmd: string, args: readonly string[], io: CliIo): number {
-  const staticResult = handleStaticCommand(cmd, io);
-  if (staticResult !== null) {
-    return staticResult;
+function parseOptionalPortFlag(args: readonly string[]): number | undefined {
+  const raw = getFlagValue(args, '--port');
+  if (raw === undefined) {
+    return undefined;
   }
-  if (cmd === 'doctor' || (cmd === 'serve' && args.includes('--check'))) {
-    return runDoctor(io);
+  const port = Number(raw);
+  return Number.isInteger(port) && port >= 0 && port <= 65_535 ? port : undefined;
+}
+
+function runServeCheck(mode: 'stdio' | 'http', io: CliIo): Promise<number> {
+  loadRuntimeConfig(io.env);
+  if (mode === 'http') {
+    assertHttpAuthConfigured(loadHttpServerConfigFromEnv(io.env).auth);
   }
-  io.stderr(`Unknown or unsupported Wave 1 command: "${cmd}". Run --help for usage.`);
+  return runDoctorCommand(['--offline'], io, io.deps);
+}
+
+function buildServeStartOpts(
+  mode: 'stdio' | 'http',
+  args: readonly string[],
+  io: CliIo
+): StartRuntimeOptions {
+  const hostOverride = getFlagValue(args, '--host');
+  const portOverride = parseOptionalPortFlag(args);
+  return {
+    mode,
+    env: io.env,
+    ...(hostOverride ? { hostOverride } : {}),
+    ...(portOverride !== undefined ? { portOverride } : {}),
+  };
+}
+
+async function runServeCommand(args: readonly string[], io: CliIo): Promise<number> {
+  const mode = args.includes('--http') ? 'http' : 'stdio';
+  if (args.includes('--check')) {
+    return runServeCheck(mode, io);
+  }
+  const starter = io.startRuntime ?? startMcpRuntime;
+  const running = await starter(buildServeStartOpts(mode, args, io));
+  if (running.mode === 'http') {
+    io.stderr(`[mcp-nginx-proxy-manager] HTTP listening on ${running.host}:${running.port}`);
+  }
+  return EXIT_OK;
+}
+
+async function dispatchAsyncCommand(
+  cmd: string,
+  args: readonly string[],
+  io: CliIo
+): Promise<number> {
+  const syncRes = handleStaticSyncCommand(cmd, args, io);
+  if (syncRes !== null) {
+    return syncRes;
+  }
+  if (cmd === 'doctor') {
+    return runDoctorCommand(args, io, io.deps);
+  }
+  if (cmd === 'export-compliance') {
+    return runExportComplianceCommand(args, io, io.deps);
+  }
+  if (cmd === 'serve') {
+    return runServeCommand(args, io);
+  }
+  io.stderr(`Unknown command: "${cmd}". Run --help for usage.`);
   return EXIT_CONFIG;
 }
 
@@ -145,11 +202,54 @@ function handleCliError(error: unknown, io: CliIo): number {
   return EXIT_RUNTIME;
 }
 
+export async function runCliAsync(args: readonly string[], io: CliIo): Promise<number> {
+  try {
+    assertNoSecretFlags(args);
+    const cmd = args[0];
+    return cmd ? await dispatchAsyncCommand(cmd, args.slice(1), io) : handleBareInvocation(io);
+  } catch (error) {
+    return handleCliError(error, io);
+  }
+}
+
+function runSyncDoctorFallback(io: CliIo): number {
+  const cfg = loadRuntimeConfig(io.env);
+  io.stdout(
+    JSON.stringify(
+      {
+        status: 'ok',
+        version: PACKAGE_VERSION,
+        default_instance: cfg.defaultInstanceId,
+        instance_count: cfg.instances.size,
+        toolset_profile: cfg.toolsetProfile,
+        allow_writes: cfg.allowWrites,
+        offline: cfg.offline,
+        docs_reachable: 'skipped_offline',
+      },
+      null,
+      2
+    )
+  );
+  return EXIT_OK;
+}
+
+function dispatchSyncCommand(cmd: string, args: readonly string[], io: CliIo): number {
+  const syncRes = handleStaticSyncCommand(cmd, args, io);
+  if (syncRes !== null) {
+    return syncRes;
+  }
+  if (cmd === 'doctor' || (cmd === 'serve' && args.includes('--check'))) {
+    return runSyncDoctorFallback(io);
+  }
+  io.stderr(`Unknown command: "${cmd}". Run --help for usage.`);
+  return EXIT_CONFIG;
+}
+
 export function runCli(args: readonly string[], io: CliIo): number {
   try {
     assertNoSecretFlags(args);
     const cmd = args[0];
-    return cmd ? dispatchCommand(cmd, args.slice(1), io) : handleBareInvocation(io);
+    return cmd ? dispatchSyncCommand(cmd, args.slice(1), io) : handleBareInvocation(io);
   } catch (error) {
     return handleCliError(error, io);
   }
@@ -159,12 +259,15 @@ export function runCli(args: readonly string[], io: CliIo): number {
 const isDirectMain =
   process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];
 if (isDirectMain) {
-  const code = runCli(process.argv.slice(2), {
+  void runCliAsync(process.argv.slice(2), {
     stdout: (line) => console.log(line),
     stderr: (line) => console.error(line),
     isTTY: Boolean(process.stdin.isTTY),
     env: process.env,
+  }).then((code) => {
+    if (process.argv[2] !== 'serve' || process.argv.includes('--check') || code !== EXIT_OK) {
+      process.exit(code);
+    }
   });
-  process.exit(code);
 }
 /* v8 ignore stop */

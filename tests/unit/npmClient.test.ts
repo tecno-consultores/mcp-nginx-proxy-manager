@@ -21,7 +21,6 @@ import { DEFAULT_PROXY_DEFAULTS, type NpmInstanceConfig } from '../../src/config
 import {
   NpmApiError,
   NpmAuthError,
-  NpmConfigError,
   NpmSecurityError,
   NpmTransportError,
   NpmValidationError,
@@ -65,10 +64,23 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
 
   it('REQ-005 completes RFC 6238 TOTP 2FA and Cloudflare Access Service Token headers', async () => {
     const totpSecret = 'JBSWY3DPEHPK3PXP';
-    expect(decodeBase32('JBSWY3DPEHPK3PXP').length).toBeGreaterThan(0);
-    expect(() => decodeBase32('')).toThrow(NpmConfigError);
-    expect(() => decodeBase32('INVALID!')).toThrow(NpmConfigError);
+    expect(decodeBase32('JBSWY3DPEHPK3PXP').toString('hex')).toBe('48656c6c6f21deadbeef');
+    expect(() => decodeBase32('')).toThrow(/empty/i);
+    expect(() => decodeBase32('INVALID!')).toThrow(/Invalid base32/);
+    // Official RFC 6238 SHA-1 test vectors (ASCII "12345678901234567890")
+    const rfcSecret = 'GEZD GNBV-GY3T QOJQ GEZD GNBV GY3T QOJQ=';
+    expect(generateTotpCode(rfcSecret, 59_000)).toBe('287082');
+    expect(generateTotpCode(rfcSecret, 1_111_111_109_000)).toBe('081804');
     expect(generateTotpCode(totpSecret, 59_000)).toMatch(/^\d{6}$/);
+
+    // Circuit breaker default threshold (3) & exact error detail
+    const defaultCb = new InstanceCircuitBreaker();
+    defaultCb.recordFailure();
+    defaultCb.recordFailure();
+    expect(defaultCb.getState()).toBe('CLOSED');
+    defaultCb.recordFailure();
+    expect(defaultCb.getState()).toBe('OPEN');
+    expect(() => defaultCb.assertCanRequest('edge-1')).toThrow(/edge-1/);
 
     const fake = new FakeNpmServer({
       require2fa: true,

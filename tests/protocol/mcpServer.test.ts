@@ -9,8 +9,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadRuntimeConfig } from '../../src/config/inventory.js';
+import { GuardrailRefusalError } from '../../src/security/guardrails.js';
 import { createNpmMcpServer } from '../../src/server/mcpServer.js';
-import { buildExceptionToolResult } from '../../src/server/outputEnvelope.js';
+import { buildDualToolResult, buildExceptionToolResult } from '../../src/server/outputEnvelope.js';
 import { isToolVisible, matchesAnyGlob } from '../../src/server/toolProfiles.js';
 import { filterClientCollection } from '../../src/tools/collectionFilter.js';
 import { FakeNpmServer } from '../fakeNpmServer.js';
@@ -78,6 +79,10 @@ describe('REQ-014 & REQ-019: MCP SDK InMemoryTransport Protocol Contract (QA-CON
     expect(matchesAnyGlob('npm_list_proxy_hosts', ['npm_list_*'])).toBe(true);
     expect(matchesAnyGlob('npm_list_proxy_hosts', ['*_proxy_*'])).toBe(true);
     expect(matchesAnyGlob('npm_list_proxy_hosts', ['npm_*_missing_*'])).toBe(false);
+    expect(matchesAnyGlob('ab_cd', ['ab*cd'])).toBe(true);
+    expect(matchesAnyGlob('ab_xy', ['ab*cd'])).toBe(false);
+    expect(matchesAnyGlob('xy_cd', ['ab*cd'])).toBe(false);
+    expect(matchesAnyGlob('a_b_a', ['a*b*b'])).toBe(false);
     expect(matchesAnyGlob('npm_list_proxy_hosts', ['exact'])).toBe(false);
     expect(matchesAnyGlob('npm_list_proxy_hosts', ['npm_list_proxy_hosts'])).toBe(true);
     expect(
@@ -115,10 +120,35 @@ describe('REQ-014 & REQ-019: MCP SDK InMemoryTransport Protocol Contract (QA-CON
     );
     expect(filtered.total).toBe(1);
 
-    // Output envelope handles non-Error throws cleanly
+    // Output envelope verifies exact dual content/structuredContent, isError, warnings, and refusal/error payloads
+    const okEnv = buildDualToolResult({
+      ok: true,
+      tool: 'npm_test',
+      status: 'OK',
+      summary: 'all good',
+      data: { v: 1 },
+      warnings: [],
+    });
+    expect(okEnv.isError).toBeUndefined();
+    expect(okEnv.content).toHaveLength(1);
+    expect(JSON.parse(okEnv.content[0]!.text)).toEqual(okEnv.structuredContent);
+
+    const refEnv = buildExceptionToolResult(
+      'npm_test',
+      new GuardrailRefusalError({ control: 'S1', message: 'blocked', remedy: 'fix it' })
+    );
+    expect(refEnv.isError).toBeUndefined();
+    expect(refEnv.structuredContent.ok).toBe(false);
+    expect(refEnv.structuredContent.status).toBe('REFUSED');
+    expect(refEnv.structuredContent.data).toEqual({ control: 'S1', remedy: 'fix it' });
+    expect(refEnv.structuredContent.warnings).toEqual([]);
+
     const nonErr = buildExceptionToolResult('npm_test', 'raw string error');
     expect(nonErr.isError).toBe(true);
+    expect(nonErr.structuredContent.ok).toBe(false);
     expect(nonErr.structuredContent.summary).toBe('raw string error');
+    expect(nonErr.structuredContent.data).toEqual({ error: 'raw string error' });
+    expect(nonErr.structuredContent.warnings).toEqual([]);
   });
 
   it('REQ-014 & REQ-019 exercises sre-ro profile, read tools, resources and SOP prompts over InMemoryTransport', async () => {

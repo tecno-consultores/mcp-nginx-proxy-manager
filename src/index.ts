@@ -2,134 +2,38 @@
 // Copyright (C) 2026 Tecno Consultores
 
 export { PACKAGE_NAME, PACKAGE_VERSION } from './version.js';
-export {
-  DEFAULT_PROXY_DEFAULTS,
-  loadRuntimeConfig,
-  normalizeNpmUrl,
-  parseBoolEnv,
-  parseCsvEnv,
-  type ApprovalMode,
-  type NpmInstanceConfig,
-  type ProxyDefaults,
-  type RuntimeConfig,
-  type ToolsetProfile,
-} from './config/inventory.js';
-export {
-  EXIT_CONFIG,
-  EXIT_NETWORK,
-  EXIT_OK,
-  EXIT_RUNTIME,
-  EXIT_SECURITY,
-  NpmApiError,
-  NpmAuthError,
-  NpmConfigError,
-  NpmMcpError,
-  NpmSecurityError,
-  NpmTransportError,
-  NpmValidationError,
-} from './security/errors.js';
-export { assertSecureFile, readSecureTextFile } from './security/fileGuard.js';
-export {
-  ACCOUNT_PATH_PREFIXES,
-  GuardrailRefusalError,
-  HOST_FAMILIES,
-  assertAccountMutationAllowed,
-  assertAdvancedConfigAllowed,
-  assertCertExportAllowed,
-  assertNotSelfAccount,
-  assertNotTokenOracle,
-  assertProtectedDependentsClear,
-  assertProtectedDomainsClear,
-  assertWriteGates,
-  isAccountOrSettingsPath,
-  matchedProtectedDomains,
-} from './security/guardrails.js';
-export { isBlockedNonPublicIp } from './security/ipCidr.js';
-export {
-  REDACTED,
-  SENSITIVE_KEYS,
-  redactErrorMessage,
-  redactOutbound,
-} from './security/redactor.js';
-export {
-  NPM_DOCS_ORIGIN,
-  NPM_SITEMAP_URL,
-  NVD_CVE_API_URL,
-  assertAllowedDocsUrl,
-  assertAllowedNvdUrl,
-  assertAllowedSitemapUrl,
-  safeExternalFetch,
-} from './security/ssrfGuard.js';
-export {
-  hasControlCharacters,
-  validateDomainNames,
-  validateEmail,
-  validateForwardScheme,
-  validateHostOrIp,
-  validateHostname,
-  validateIpOrCidr,
-  validateLocationPath,
-  validatePort,
-  validatePositiveId,
-  validateRedirectCode,
-  validateSettingId,
-} from './security/validators.js';
-export { InstanceCircuitBreaker, type CircuitState } from './client/circuitBreaker.js';
-export { NpmClient, buildTlsDispatcher, verifyCertPin } from './client/npmClient.js';
-export { decodeBase32, generateTotpCode } from './client/totp.js';
-export {
-  UPDATE_FIELDS,
-  ResourceUpdateMutex,
-  buildLetsEncryptPayload,
-  isVersionAtLeast,
-  mergeUpdatePayload,
-  parseNpmVersionResponse,
-  supportsNativeRestLogs,
-} from './client/versionCompat.js';
-export {
-  MAX_LOCAL_LOG_BYTES,
-  MAX_LOCAL_LOG_LINES,
-  fetchAdaptiveLogSources,
-  fetchAdaptiveLogTail,
-  listLocalLogFiles,
-  readLocalProxyHostLogs,
-} from './logs/nginxLogReader.js';
-export {
-  canonicalizeNpmSnapshot,
-  diffNpmConfig,
-  saveGoldenSnapshot0600,
-} from './services/configDiff.js';
-export { OFFLINE_NPM_CVE_CATALOG, checkNpmCves, isVersionLessThan } from './services/cveMatcher.js';
-export {
-  auditExpiringCertificates,
-  createProxyHostWithLetsEncrypt,
-  domainMatchesList,
-  findHostByDomain,
-  verifyTlsDeployment,
-} from './services/diagnose.js';
-export {
-  DOCS_INDEX_TTL_MS,
-  DOCS_NEGATIVE_TTL_MS,
-  DocsIndexCache,
-  OFFLINE_NPM_DOCS_INDEX,
-  extractReadableDocText,
-  getNpmDocTopic,
-  loadPinnedApiEntries,
-  parseSitemapUrls,
-  searchNpmDocs,
-} from './services/docsGrounding.js';
-export {
-  HybridSafeModePlanner,
-  MAX_PLAN_TTL_SECONDS,
-  executeWithRollback,
-} from './services/safeMode.js';
-export { buildSarif210Report, exportComplianceSarif0600 } from './services/sarifExport.js';
-export { evaluateAuditSnapshot, runNpmSecurityAudit } from './services/securityAudit.js';
-export { createNpmMcpServer } from './server/mcpServer.js';
-export {
-  ToolOutputEnvelopeSchema,
-  buildDualToolResult,
-  buildExceptionToolResult,
-} from './server/outputEnvelope.js';
-export { isToolVisible, matchesAnyGlob } from './server/toolProfiles.js';
-export { formatHelpText, formatInventoryTemplate, runCli } from './cli.js';
+export * from './security/errors.js';
+export * from './security/fileGuard.js';
+export * from './security/validators.js';
+export * from './security/redactor.js';
+export * from './security/ipCidr.js';
+export * from './security/ssrfGuard.js';
+export * from './security/guardrails.js';
+export * from './security/jwtVerifier.js';
+export * from './security/rbac.js';
+export * from './security/httpSecurity.js';
+export * from './config/inventory.js';
+export * from './client/circuitBreaker.js';
+export * from './client/totp.js';
+export * from './client/versionCompat.js';
+export * from './client/npmClient.js';
+export * from './logs/nginxLogReader.js';
+export * from './services/safeMode.js';
+export * from './services/docsGrounding.js';
+export * from './services/diagnose.js';
+export * from './services/securityAudit.js';
+export * from './services/configDiff.js';
+export * from './services/cveMatcher.js';
+export * from './services/sarifExport.js';
+export * from './server/outputEnvelope.js';
+export * from './server/toolProfiles.js';
+export * from './server/mcpServer.js';
+export * from './server/httpServer.js';
+export * from './runtime/bootstrap.js';
+export * from './tools/collectionFilter.js';
+export * from './tools/readTools.js';
+export * from './tools/mutationTools.js';
+export * from './resources/npmResources.js';
+export * from './prompts/npmPrompts.js';
+export * from './cli/commands.js';
+export { formatHelpText, runCli, runCliAsync } from './cli.js';

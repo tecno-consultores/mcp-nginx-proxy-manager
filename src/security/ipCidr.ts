@@ -52,10 +52,7 @@ function isBlockedIpv6Prefix(lower: string): boolean {
 }
 
 export function isBlockedNonPublicIp(rawIp: string): boolean {
-  const clean = rawIp
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '');
+  const clean = normalizeIpToken(rawIp);
   const family = net.isIP(clean);
   if (family === 4) {
     return isBlockedIpv4(clean);
@@ -65,4 +62,88 @@ export function isBlockedNonPublicIp(rawIp: string): boolean {
   }
   const mapped = extractMappedIpv4(clean);
   return mapped !== null ? isBlockedIpv4(mapped) : isBlockedIpv6Prefix(clean);
+}
+
+function normalizeIpToken(rawIp: string): string {
+  return rawIp
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+}
+
+export function isLocalOrPrivateIp(rawIp: string): boolean {
+  const clean = normalizeIpToken(rawIp);
+  return net.isIP(clean) !== 0 && isBlockedNonPublicIp(clean);
+}
+
+function splitColonSection(part: string | undefined): string[] {
+  return part ? part.split(':') : [];
+}
+
+function expandIpv6ToBigInt(ip: string): bigint {
+  const halves = ip.split('::');
+  const left = splitColonSection(halves[0]);
+  const right = splitColonSection(halves[1]);
+  const missing = 8 - (left.length + right.length);
+  const groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  let acc = 0n;
+  for (const grp of groups) {
+    acc = (acc << 16n) | BigInt(parseInt(grp, 16));
+  }
+  return acc;
+}
+
+function parsePrefix(prefixStr: string | undefined, maxBits: number): number | null {
+  const prefix = prefixStr === undefined ? maxBits : Number(prefixStr);
+  return Number.isInteger(prefix) && prefix >= 0 && prefix <= maxBits ? prefix : null;
+}
+
+function matchIpv4Cidr(ip: string, netAddr: string, prefixStr: string | undefined): boolean {
+  const prefix = parsePrefix(prefixStr, 32);
+  if (prefix === null) {
+    return false;
+  }
+  return prefix === 0 || ipv4InCidr(ipv4ToInt(ip), ipv4ToInt(netAddr), prefix);
+}
+
+function matchIpv6Cidr(ip: string, netAddr: string, prefixStr: string | undefined): boolean {
+  const prefix = parsePrefix(prefixStr, 128);
+  if (prefix === null) {
+    return false;
+  }
+  if (prefix === 0) {
+    return true;
+  }
+  const shift = BigInt(128 - prefix);
+  return expandIpv6ToBigInt(ip) >> shift === expandIpv6ToBigInt(netAddr) >> shift;
+}
+
+function unwrapMappedIp(raw: string): string {
+  const clean = normalizeIpToken(raw);
+  return extractMappedIpv4(clean) ?? clean;
+}
+
+function parseCidrParts(
+  rawCidr: string
+): { readonly net: string; readonly prefix?: string } | null {
+  const [rawNet, prefixStr, extra] = rawCidr.trim().split('/');
+  if (!rawNet || extra !== undefined) {
+    return null;
+  }
+  return { net: unwrapMappedIp(rawNet), ...(prefixStr !== undefined ? { prefix: prefixStr } : {}) };
+}
+
+export function isIpInCidr(rawIp: string, rawCidr: string): boolean {
+  const parsed = parseCidrParts(rawCidr);
+  if (parsed === null) {
+    return false;
+  }
+  const ip = unwrapMappedIp(rawIp);
+  const ipFamily = net.isIP(ip);
+  if (ipFamily === 0 || ipFamily !== net.isIP(parsed.net)) {
+    return false;
+  }
+  return ipFamily === 4
+    ? matchIpv4Cidr(ip, parsed.net, parsed.prefix)
+    : matchIpv6Cidr(ip, parsed.net, parsed.prefix);
 }

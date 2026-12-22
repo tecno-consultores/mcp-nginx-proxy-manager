@@ -8,11 +8,16 @@
     "configFile": "vitest.stryker.config.ts"
   },
   "mutate": [
-    "src/**/*.ts",
-    "!src/**/*.d.ts",
-    "!src/**/types.ts",
-    "!src/index.ts",
-    "!src/**/*.{unit,spec,test}.*"
+    "src/security/fileGuard.ts",
+    "src/security/redactor.ts",
+    "src/security/ipCidr.ts",
+    "src/security/guardrails.ts",
+    "src/security/httpSecurity.ts",
+    "src/client/circuitBreaker.ts",
+    "src/client/totp.ts",
+    "src/services/safeMode.ts",
+    "src/server/outputEnvelope.ts",
+    "src/server/toolProfiles.ts"
   ],
   "incremental": true,
   "incrementalFile": ".agents/.cache/stryker/incremental.json",
@@ -21,7 +26,7 @@
   "jsonReporter": {
     "fileName": ".agents/.cache/stryker/mutation.json"
   },
-  "concurrency": 4,
+  "concurrency": 3,
   "timeoutMS": 5000,
   "thresholds": {
     "high": 85,

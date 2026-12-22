@@ -30,15 +30,44 @@ function makeRuntime(overrides: Record<string, string> = {}): RuntimeConfig {
   });
 }
 
+function expectRefusal(fn: () => unknown, control: string): void {
+  try {
+    fn();
+    expect.unreachable(`expected GuardrailRefusalError(${control})`);
+  } catch (err) {
+    expect(err).toBeInstanceOf(GuardrailRefusalError);
+    const refusal = err as GuardrailRefusalError;
+    expect(refusal.control).toBe(control);
+    expect(refusal.message.length).toBeGreaterThan(5);
+    expect(refusal.remedy.length).toBeGreaterThan(5);
+    expect(refusal.code).toBe(`GUARDRAIL_${control}`);
+  }
+}
+
+async function expectRefusalAsync(promise: Promise<unknown>, control: string): Promise<void> {
+  try {
+    await promise;
+    expect.unreachable(`expected GuardrailRefusalError(${control})`);
+  } catch (err) {
+    expect(err).toBeInstanceOf(GuardrailRefusalError);
+    const refusal = err as GuardrailRefusalError;
+    expect(refusal.control).toBe(control);
+    expect(refusal.message.length).toBeGreaterThan(5);
+    expect(refusal.remedy.length).toBeGreaterThan(5);
+  }
+}
+
 describe('REQ-011: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
   it('REQ-011 matches protected domains with bidirectional wildcards while excluding apex', () => {
-    expect(matchedProtectedDomains(['app.corp.net'], ['*.corp.net'])).toEqual(['*.corp.net']);
+    expect(matchedProtectedDomains([' APP.CORP.NET. '], ['*.corp.net'])).toEqual(['*.corp.net']);
     expect(matchedProtectedDomains(['*.protected.local'], ['npm.protected.local'])).toEqual([
       'npm.protected.local',
     ]);
     // Apex is NOT covered by *.corp.net per Nginx semantics
     expect(matchedProtectedDomains(['corp.net'], ['*.corp.net'])).toEqual([]);
+    expect(matchedProtectedDomains(['.corp.net'], ['*.corp.net'])).toEqual([]);
     expect(matchedProtectedDomains('not-an-array', ['*.corp.net'])).toEqual([]);
+    expect(matchedProtectedDomains([123, 'app.corp.net'], ['*.corp.net'])).toEqual(['*.corp.net']);
     // ANY domain match protects the whole host
     expect(
       matchedProtectedDomains(['spare.example.com', 'npm.protected.local'], ['npm.protected.local'])
@@ -46,51 +75,49 @@ describe('REQ-011: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
   });
 
   it('REQ-011 enforces D13 /tokens oracle exclusion, write gates, S6, S8, and advanced_config latch', () => {
-    expect(() => assertNotTokenOracle('/tokens')).toThrow(GuardrailRefusalError);
-    expect(() => assertNotTokenOracle('/tokens/2fa')).toThrow(GuardrailRefusalError);
+    expectRefusal(() => assertNotTokenOracle('/tokens'), 'D13');
+    expectRefusal(() => assertNotTokenOracle(' /TOKENS/2fa '), 'D13');
     expect(() => assertNotTokenOracle('/nginx/proxy-hosts')).not.toThrow();
 
     const roRuntime = makeRuntime();
     const inst = roRuntime.instances.get('default')!;
-    expect(() => assertWriteGates({ runtime: roRuntime, instance: inst })).toThrow(
-      GuardrailRefusalError
-    );
+    expectRefusal(() => assertWriteGates({ runtime: roRuntime, instance: inst }), 'READ_ONLY');
 
     const rwRuntime = makeRuntime({ NPM_ALLOW_WRITES: 'true' });
     const rwInst = rwRuntime.instances.get('default')!;
-    expect(() =>
-      assertWriteGates({ runtime: rwRuntime, instance: { ...rwInst, allowWrites: false } })
-    ).toThrow(GuardrailRefusalError);
-    expect(() =>
-      assertWriteGates({ runtime: rwRuntime, instance: rwInst, principalHasMutate: false })
-    ).toThrow(GuardrailRefusalError);
+    expectRefusal(
+      () => assertWriteGates({ runtime: rwRuntime, instance: { ...rwInst, allowWrites: false } }),
+      'INSTANCE_READ_ONLY'
+    );
+    expectRefusal(
+      () => assertWriteGates({ runtime: rwRuntime, instance: rwInst, principalHasMutate: false }),
+      'RBAC_MUTATE_DENIED'
+    );
     expect(() =>
       assertWriteGates({ runtime: rwRuntime, instance: rwInst, principalHasMutate: true })
     ).not.toThrow();
 
     // advanced_config latch on host & nested locations
-    expect(() =>
-      assertAdvancedConfigAllowed(roRuntime, 'proxy_pass http://169.254.169.254;')
-    ).toThrow(GuardrailRefusalError);
-    expect(() =>
-      assertAdvancedConfigAllowed(roRuntime, '', [{ advanced_config: 'alias /etc/;' }])
-    ).toThrow(GuardrailRefusalError);
+    expectRefusal(
+      () => assertAdvancedConfigAllowed(roRuntime, 'proxy_pass http://169.254.169.254;'),
+      'ADVANCED_CONFIG'
+    );
+    expectRefusal(
+      () => assertAdvancedConfigAllowed(roRuntime, '', [{ advanced_config: 'alias /etc/;' }]),
+      'ADVANCED_CONFIG'
+    );
     const advRuntime = makeRuntime({ NPM_ALLOW_ADVANCED_CONFIG: 'true' });
     expect(() => assertAdvancedConfigAllowed(advRuntime, 'add_header X-Test 1;')).not.toThrow();
 
     // S6 path-prefix latch on /users & /settings
-    expect(() => assertAccountMutationAllowed(roRuntime, '/users')).toThrow(GuardrailRefusalError);
-    expect(() => assertAccountMutationAllowed(roRuntime, '/users/2/2fa')).toThrow(
-      GuardrailRefusalError
-    );
-    expect(() => assertAccountMutationAllowed(roRuntime, '/settings/default-site')).toThrow(
-      GuardrailRefusalError
-    );
+    expectRefusal(() => assertAccountMutationAllowed(roRuntime, '/users'), 'S6');
+    expectRefusal(() => assertAccountMutationAllowed(roRuntime, '/users/2/2fa'), 'S6');
+    expectRefusal(() => assertAccountMutationAllowed(roRuntime, '/settings/default-site'), 'S6');
     const accRuntime = makeRuntime({ NPM_ALLOW_ACCOUNT_MUTATION: 'true' });
     expect(() => assertAccountMutationAllowed(accRuntime, '/users/2')).not.toThrow();
 
     // S8 cert export latch
-    expect(() => assertCertExportAllowed(roRuntime)).toThrow(GuardrailRefusalError);
+    expectRefusal(() => assertCertExportAllowed(roRuntime), 'S8');
     expect(() =>
       assertCertExportAllowed(makeRuntime({ NPM_ALLOW_CERT_EXPORT: 'true' }))
     ).not.toThrow();
@@ -105,37 +132,53 @@ describe('REQ-011: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
 
     // S7: 'me' refused without round-trip; user 1 matches email; user 2 passes
     const callsBefore = fake.requestCount;
-    await expect(assertNotSelfAccount(client, 'me')).rejects.toThrow(GuardrailRefusalError);
+    await expectRefusalAsync(assertNotSelfAccount(client, 'me'), 'S7');
     expect(fake.requestCount).toBe(callsBefore);
-    await expect(assertNotSelfAccount(client, 1)).rejects.toThrow(GuardrailRefusalError);
+    await expectRefusalAsync(assertNotSelfAccount(client, 1), 'S7');
     await expect(assertNotSelfAccount(client, 2)).resolves.toBeUndefined();
 
     // S1 live-state check blocks protected proxy host #2, allows non-protected #1
-    await expect(assertProtectedDomainsClear(client, runtime, 'proxy-hosts', 2)).rejects.toThrow(
-      GuardrailRefusalError
-    );
+    await expectRefusalAsync(assertProtectedDomainsClear(client, runtime, 'proxy-hosts', 2), 'S1');
     const host1 = await assertProtectedDomainsClear(client, runtime, 'proxy-hosts', 1);
     expect(host1.id).toBe(1);
 
     // S1 fail-closed on malformed proxy host lacking domain_names
     fake.proxyHosts.set(9, { id: 9 });
-    await expect(assertProtectedDomainsClear(client, runtime, 'proxy-hosts', 9)).rejects.toThrow(
-      GuardrailRefusalError
-    );
+    await expectRefusalAsync(assertProtectedDomainsClear(client, runtime, 'proxy-hosts', 9), 'S1');
     // Streams may legitimately omit domain_names
     await expect(assertProtectedDomainsClear(client, runtime, 'streams', 1)).resolves.toBeDefined();
 
     // S1 reverse dependency scan blocks deleting cert #2 and access list #1 used by protected host #2
-    await expect(
-      assertProtectedDependentsClear(client, runtime, 'certificates', 2)
-    ).rejects.toThrow(GuardrailRefusalError);
-    await expect(
-      assertProtectedDependentsClear(client, runtime, 'access-lists', 1)
-    ).rejects.toThrow(GuardrailRefusalError);
+    await expectRefusalAsync(
+      assertProtectedDependentsClear(client, runtime, 'certificates', 2),
+      'S1'
+    );
+    await expectRefusalAsync(
+      assertProtectedDependentsClear(client, runtime, 'access-lists', 1),
+      'S1'
+    );
     // Cert #1 is only bound to non-protected hosts
     await expect(
       assertProtectedDependentsClear(client, runtime, 'certificates', 1)
     ).resolves.toBeUndefined();
+
+    // Redirection & dead host reverse dep scans
+    fake.redirectionHosts.set(99, {
+      id: 99,
+      domain_names: ['npm.protected.local'],
+      certificate_id: 99,
+    });
+    await expectRefusalAsync(
+      assertProtectedDependentsClear(client, runtime, 'certificates', 99),
+      'S1'
+    );
+    fake.redirectionHosts.delete(99);
+    fake.deadHosts.set(99, { id: 99, domain_names: ['npm.protected.local'], certificate_id: 98 });
+    await expectRefusalAsync(
+      assertProtectedDependentsClear(client, runtime, 'certificates', 98),
+      'S1'
+    );
+    fake.deadHosts.delete(99);
 
     // Explicit NPM_ALLOW_SELF_MUTATION=true overrides S1
     const selfMutRuntime = makeRuntime({ NPM_ALLOW_SELF_MUTATION: 'true' });
@@ -163,21 +206,39 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
       previewSnapshot: { id: 1 },
       ttlSeconds: 600, // clamped to 300
     });
+    const planDefaultTtl = planner.createPlan({
+      instanceId: 'default',
+      action: 'delete',
+      resourcePath: '/nginx/proxy-hosts',
+      targetId: 2,
+      previewSnapshot: { id: 2 },
+    });
     expect(plan.expiresAtMs - plan.createdAtMs).toBe(300_000);
+    expect(planDefaultTtl.expiresAtMs - planDefaultTtl.createdAtMs).toBe(300_000);
+    expect(plan.snapshotSha256).not.toBe(planDefaultTtl.snapshotSha256);
+    expect(plan.approvalCode).toMatch(/^[0-9A-F]{8}$/);
     expect(planner.getPlan(plan.planId)?.planId).toBe(plan.planId);
 
-    // Tampered signature rejected
-    expect(() =>
+    // Tampered signature or field rejected with INVALID_PLAN_SIGNATURE
+    try {
       planner.verifyAndConsume(
-        { ...plan, signatureHex: '00'.repeat(32) },
+        { ...plan, targetId: 999 },
         { approvalMode: 'code-only', approvalCode: plan.approvalCode }
-      )
-    ).toThrow(NpmSecurityError);
+      );
+      expect.unreachable();
+    } catch (err) {
+      expect((err as NpmSecurityError).code).toBe('INVALID_PLAN_SIGNATURE');
+      expect((err as NpmSecurityError).message).toContain('HMAC');
+    }
 
-    // Wrong approval code / missing elicitation / auto missing both rejected
-    expect(() =>
-      planner.verifyAndConsume(plan, { approvalMode: 'code-only', approvalCode: 'WRONG' })
-    ).toThrow(NpmSecurityError);
+    // Wrong approval code / missing elicitation / auto missing both rejected with APPROVAL_REQUIRED
+    try {
+      planner.verifyAndConsume(plan, { approvalMode: 'code-only', approvalCode: 'WRONG' });
+      expect.unreachable();
+    } catch (err) {
+      expect((err as NpmSecurityError).code).toBe('APPROVAL_REQUIRED');
+      expect((err as NpmSecurityError).message).toContain('code-only');
+    }
     expect(() =>
       planner.verifyAndConsume(plan, {
         approvalMode: 'elicitation-required',
@@ -188,20 +249,32 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
       NpmSecurityError
     );
 
-    // Expired plan rejected
-    expect(() =>
+    // Expired plan rejected with PLAN_EXPIRED (exact boundary expiresAtMs still valid!)
+    try {
       planner.verifyAndConsume(plan, {
         approvalMode: 'code-only',
         approvalCode: plan.approvalCode,
-        nowMs: clock + 301_000,
-      })
-    ).toThrow(NpmSecurityError);
+        nowMs: clock + 300_001,
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect((err as NpmSecurityError).code).toBe('PLAN_EXPIRED');
+      expect((err as NpmSecurityError).message).toContain('expired');
+    }
 
-    // Valid consume succeeds once, replay rejected
-    planner.verifyAndConsume(plan, { approvalMode: 'auto', approvalCode: plan.approvalCode });
-    expect(() =>
-      planner.verifyAndConsume(plan, { approvalMode: 'auto', approvalCode: plan.approvalCode })
-    ).toThrow(NpmSecurityError);
+    // Valid consume at exact expiry boundary with whitespace-padded code succeeds once; replay throws PLAN_REPLAY
+    planner.verifyAndConsume(plan, {
+      approvalMode: 'auto',
+      approvalCode: ` ${plan.approvalCode} `,
+      nowMs: plan.expiresAtMs,
+    });
+    try {
+      planner.verifyAndConsume(plan, { approvalMode: 'auto', approvalCode: plan.approvalCode });
+      expect.unreachable();
+    } catch (err) {
+      expect((err as NpmSecurityError).code).toBe('PLAN_REPLAY');
+      expect((err as NpmSecurityError).message).toContain('consumed');
+    }
   });
 
   it('REQ-012 executes logical rollback on apply failure, verify failure, and handles rollback error', async () => {
@@ -212,6 +285,7 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
       rollback: async () => undefined,
     });
     expect(ok.applied).toBe(true);
+    expect(ok.verified).toBe(true);
     expect(ok.rolledBack).toBe(false);
 
     let restored: Record<string, unknown> | null = null;
@@ -224,7 +298,9 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
       },
     });
     expect(verifyFail.applied).toBe(false);
+    expect(verifyFail.verified).toBe(false);
     expect(verifyFail.rolledBack).toBe(true);
+    expect(verifyFail.failureReason).toContain('Post-mutation verification failed');
     expect(restored).toEqual({ id: 1, old: true });
 
     const applyFailAndRbFail = await executeWithRollback({
@@ -237,6 +313,7 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
       },
     });
     expect(applyFailAndRbFail.applied).toBe(false);
+    expect(applyFailAndRbFail.verified).toBe(false);
     expect(applyFailAndRbFail.rolledBack).toBe(false);
     expect(applyFailAndRbFail.rollbackError).toContain('rollback also failed');
     expect(applyFailAndRbFail.failureReason).toContain('upstream 500');
