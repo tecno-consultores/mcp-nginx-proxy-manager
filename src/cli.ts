@@ -17,6 +17,7 @@ import {
   runUpgradeCommand,
   type CliAsyncDeps,
 } from './cli/commands.js';
+import { runUpgradeCommandAsync } from './cli/upgrade.js';
 import { loadRuntimeConfig } from './config/inventory.js';
 import {
   loadHttpServerConfigFromEnv,
@@ -73,7 +74,7 @@ export function formatHelpText(): string {
     '  install-skill [--dir <path>]                                   Install bundled <20 KB SKILL.md',
     '  mcp-config (print-config)                                      Print zero-trust MCP client JSON',
     '  export-compliance --output-dir <dir> [--offline-baseline]      Export 0600 SARIF 2.1.0 + .sha256',
-    '  upgrade                                                        Show safe upgrade commands',
+    '  upgrade [--cache-only] [--dir <path>] [--offline] [--dry-run] [--json]  Prune stale npx caches & check updates',
     '  uninstall                                                      Show clean uninstall instructions',
     '  completion [bash|zsh|fish]                                     Generate shell completion script',
     '  --version                                                      Print package version',
@@ -162,23 +163,36 @@ async function runServeCommand(args: readonly string[], io: CliIo): Promise<numb
   return EXIT_OK;
 }
 
+function dispatchUpgradeAsync(args: readonly string[], io: CliIo): Promise<number> {
+  return runUpgradeCommandAsync(args, io, {
+    homeDir: io.deps?.homeDir,
+    npmFetchFn: io.deps?.npmFetchFn,
+    npmDnsLookupFn: io.deps?.npmDnsLookupFn,
+    currentVersion: io.deps?.currentVersion,
+    syncSkillFn: (targetDir) => {
+      runInstallSkillCommand(['--dir', targetDir], io);
+    },
+  });
+}
+
 async function dispatchAsyncCommand(
   cmd: string,
   args: readonly string[],
   io: CliIo
 ): Promise<number> {
+  const asyncMap: Readonly<Record<string, () => Promise<number>>> = {
+    upgrade: () => dispatchUpgradeAsync(args, io),
+    doctor: () => runDoctorCommand(args, io, io.deps),
+    'export-compliance': () => runExportComplianceCommand(args, io, io.deps),
+    serve: () => runServeCommand(args, io),
+  };
+  const asyncFn = asyncMap[cmd];
+  if (asyncFn) {
+    return asyncFn();
+  }
   const syncRes = handleStaticSyncCommand(cmd, args, io);
   if (syncRes !== null) {
     return syncRes;
-  }
-  if (cmd === 'doctor') {
-    return runDoctorCommand(args, io, io.deps);
-  }
-  if (cmd === 'export-compliance') {
-    return runExportComplianceCommand(args, io, io.deps);
-  }
-  if (cmd === 'serve') {
-    return runServeCommand(args, io);
   }
   io.stderr(`Unknown command: "${cmd}". Run --help for usage.`);
   return EXIT_CONFIG;

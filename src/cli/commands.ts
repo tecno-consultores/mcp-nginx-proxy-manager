@@ -16,6 +16,7 @@ import {
 import { exportComplianceSarif0600 } from '../services/sarifExport.js';
 import { evaluateAuditSnapshot, runNpmSecurityAudit } from '../services/securityAudit.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from '../version.js';
+import { probeNpmUpdateCheck, type DoctorUpdateCheck } from './updateCheck.js';
 
 export const CLI_SUBCOMMANDS: readonly string[] = Object.freeze([
   'serve',
@@ -39,6 +40,10 @@ export interface CliAsyncDeps {
   readonly clientDeps?: NpmClientDeps;
   readonly docsFetchFn?: typeof fetch;
   readonly docsDnsLookupFn?: DnsLookupAllFn;
+  readonly npmFetchFn?: typeof fetch;
+  readonly npmDnsLookupFn?: DnsLookupAllFn;
+  readonly currentVersion?: string;
+  readonly homeDir?: string;
   readonly nowMs?: () => number;
 }
 
@@ -236,6 +241,7 @@ function buildDoctorOutput(
     readonly docsReachable: DocsReachability;
     readonly liveProbes: readonly InstanceProbeResult[];
     readonly allReachable: boolean;
+    readonly updateCheck?: DoctorUpdateCheck;
   }
 ): Record<string, unknown> {
   return {
@@ -247,6 +253,7 @@ function buildDoctorOutput(
     allow_writes: cfg.allowWrites,
     offline: opts.offline,
     docs_reachable: opts.docsReachable,
+    ...(opts.updateCheck !== undefined ? { update_check: opts.updateCheck } : {}),
     ...(opts.live ? { live_probes: opts.liveProbes } : {}),
   };
 }
@@ -257,9 +264,15 @@ async function executeLiveDoctor(
   io: CliCommandIo,
   deps: CliAsyncDeps
 ): Promise<number> {
-  const [docsReachable, liveProbes] = await Promise.all([
+  const [docsReachable, liveProbes, updateCheck] = await Promise.all([
     probeDocsReachability(offline, deps),
     probeInstancesLive(cfg, deps),
+    probeNpmUpdateCheck({
+      offline,
+      currentVersion: deps.currentVersion,
+      fetchFn: deps.npmFetchFn,
+      dnsLookupFn: deps.npmDnsLookupFn,
+    }),
   ]);
   const allReachable = liveProbes.every((p) => p.reachable);
   const payload = buildDoctorOutput(cfg, {
@@ -268,6 +281,7 @@ async function executeLiveDoctor(
     docsReachable,
     liveProbes,
     allReachable,
+    updateCheck,
   });
   io.stdout(JSON.stringify(payload, null, 2));
   return allReachable ? EXIT_OK : EXIT_NETWORK;

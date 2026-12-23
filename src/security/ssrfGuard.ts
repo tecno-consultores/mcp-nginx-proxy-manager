@@ -11,6 +11,10 @@ import { hasControlCharacters } from './validators.js';
 export const NPM_DOCS_ORIGIN = 'https://nginxproxymanager.com';
 export const NPM_SITEMAP_URL = 'https://nginxproxymanager.com/sitemap.xml';
 export const NVD_CVE_API_URL = 'https://services.nvd.nist.gov/rest/json/cves/2.0';
+export const NPM_REGISTRY_ORIGIN = 'https://registry.npmjs.org';
+export const NPM_PACKAGE_LATEST_PATH = '/@sinfallas/mcp-nginx-proxy-manager/latest';
+export const NPM_PACKAGE_LATEST_URL = `${NPM_REGISTRY_ORIGIN}${NPM_PACKAGE_LATEST_PATH}`;
+export const MAX_NPM_REGISTRY_BYTES = 64 * 1024;
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_BYTES = 1024 * 1024;
@@ -155,6 +159,25 @@ export function assertAllowedNvdUrl(rawUrl: string): URL {
   if (parsed.pathname !== '/rest/json/cves/2.0') {
     throw new NpmSecurityError(
       'Only /rest/json/cves/2.0 is permitted on services.nvd.nist.gov.',
+      'SSRF_BLOCKED'
+    );
+  }
+  return parsed;
+}
+
+function isExactNpmRegistryPath(parsed: URL): boolean {
+  return parsed.pathname === NPM_PACKAGE_LATEST_PATH && parsed.search === '' && parsed.hash === '';
+}
+
+export function assertAllowedNpmRegistryUrl(rawUrl: string = NPM_PACKAGE_LATEST_URL): URL {
+  const candidate = rawUrl.trim();
+  assertCleanInput(candidate);
+  assertNoTraversal(extractRawPath(candidate));
+  const parsed = parseUrlOrThrow(candidate, 'npm registry URL');
+  assertSafeHttpsHost(parsed, 'registry.npmjs.org');
+  if (!isExactNpmRegistryPath(parsed)) {
+    throw new NpmSecurityError(
+      `External URL '${parsed.origin}${parsed.pathname}' is outside the npm registry allowlist.`,
       'SSRF_BLOCKED'
     );
   }
