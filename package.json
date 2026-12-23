@@ -1,6 +1,6 @@
 {
   "name": "@sinfallas/mcp-nginx-proxy-manager",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "mcpName": "io.github.tecno-consultores/mcp-nginx-proxy-manager",
   "description": "Zero-trust standalone Model Context Protocol (MCP) server for Nginx Proxy Manager fleets over native REST API (/api). Read-only by default, multi-instance support, official docs grounding, TLS/security audit, and layered Safe Mode guardrails.",
   "keywords": [

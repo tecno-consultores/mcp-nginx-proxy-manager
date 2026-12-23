@@ -7,6 +7,8 @@ Todos los cambios relevantes de `@sinfallas/mcp-nginx-proxy-manager` se document
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
 ### Agregado
 - **Chequeo de actualizaciones SSRF-guarded en `doctor --live` y `upgrade` asistido (`SPEC-V110`, `REQ-027..REQ-029`):** Añadido `assertAllowedNpmRegistryUrl` (`registry.npmjs.org`, HTTPS `:443`, límite `64 KiB`, DNS público, redirección validada), objeto estructurado `update_check` en `doctor --live` (con salto zero-egress en `--offline` / `NPM_OFFLINE=true` y errores fail-soft redactados), y comando CLI `upgrade` asistido (`--cache-only`, `--dir`, `--offline`, `--dry-run`, `--json`, `--help`) con limpieza anti-symlink de cachés `~/.npm/_npx`, sincronización opcional de `SKILL.md` y `reload_notice` para el IDE.
 
