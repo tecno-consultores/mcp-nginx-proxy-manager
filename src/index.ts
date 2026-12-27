@@ -36,4 +36,6 @@ export * from './tools/mutationTools.js';
 export * from './resources/npmResources.js';
 export * from './prompts/npmPrompts.js';
 export * from './cli/commands.js';
-export { formatHelpText, runCli, runCliAsync } from './cli.js';
+export * from './cli/updateCheck.js';
+export * from './cli/upgrade.js';
+export { attachGracefulShutdown, formatHelpText, isInvokedDirectly, runCliAsync } from './cli.js';

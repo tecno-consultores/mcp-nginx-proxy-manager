@@ -13,20 +13,13 @@ if [[ "${EUID}" -eq 0 ]] && [ ! -f /.dockerenv ]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="${MCP_NPM_REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 NODE_IMAGE="sinfallas/base-node-ionic:26@sha256:6f47c02a88b79e8123ee461b2098fedc553ab253df81e13f9bb9a21e5a6b2a77"
 MCP_PUBLISHER_VERSION="v1.8.16"
 MCP_PUBLISHER_SHA256_AMD64="6e2f799550cf843c6fd3350498d56cc49be3dc0af1e6237eb0e6435c7a9d5c05"
 MCP_PUBLISHER_SHA256_ARM64="5a967e51a24389b496f65e02fc9ce6bb187763c1de59e37a8f3018323e295a6a"
 QA_UID="$(id -u)"
 QA_GID="$(id -g)"
-
-if [[ -f "${REPO_ROOT}/.env" ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source "${REPO_ROOT}/.env"
-  set +a
-fi
 
 DRY_RUN=false
 PUBLISH_REGISTRY=false
@@ -47,6 +40,23 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+load_local_env_securely() {
+  local env_file mode_oct
+  env_file="${REPO_ROOT}/.env"
+  if [[ ! -f "${env_file}" ]]; then
+    return 0
+  fi
+  mode_oct="$(stat -c '%a' "${env_file}" 2>/dev/null || stat -f '%Lp' "${env_file}" 2>/dev/null || echo "")"
+  if [[ -z "${mode_oct}" ]] || (( (8#${mode_oct} & 8#077) != 0 )); then
+    echo "ERROR: '${env_file}' has unsafe permissions (${mode_oct:-unknown}); chmod 0600 required before sourcing (SEG-01)." >&2
+    exit 1
+  fi
+  set -a
+  # shellcheck disable=SC1090
+  source "${env_file}"
+  set +a
+}
 
 verify_manifest_parity() {
   docker run --rm --restart=no --network none \
@@ -104,7 +114,7 @@ publish_npm() {
 }
 
 publish_mcp_registry() {
-  local arch url sha mode auth
+  local arch url sha mode
   arch="$(uname -m)"
   case "${arch}" in
     x86_64 | amd64)
@@ -124,7 +134,6 @@ publish_mcp_registry() {
   if [[ "${DRY_RUN}" == "true" ]]; then
     mode="validate"
   fi
-  auth="github-token"
   if [[ "${mode}" == "publish" && -z "${MCP_GITHUB_TOKEN:-}" ]]; then
     echo "ERROR: MCP_GITHUB_TOKEN (GitHub Classic PAT with read:org) is required for local MCP Registry publish." >&2
     exit 4
@@ -133,11 +142,12 @@ publish_mcp_registry() {
     --security-opt=no-new-privileges:true --cap-drop=ALL \
     -u "${QA_UID}:${QA_GID}" \
     -e HOME=/tmp -e MCP_PUB_URL="${url}" -e MCP_PUB_SHA="${sha}" \
-    -e MCP_MODE="${mode}" -e MCP_AUTH="${auth}" -e MCP_GITHUB_TOKEN="${MCP_GITHUB_TOKEN:-}" \
+    -e MCP_MODE="${mode}" -e MCP_GITHUB_TOKEN="${MCP_GITHUB_TOKEN:-}" \
     -v "${REPO_ROOT}:/app:ro" -w /app "${NODE_IMAGE}" \
     sh -c 'set -eu; set +x; umask 077; curl -fsSL "$MCP_PUB_URL" -o /tmp/m.tgz; printf "%s  /tmp/m.tgz\n" "$MCP_PUB_SHA" | sha256sum -c - >/dev/null; tar -xzf /tmp/m.tgz -C /tmp mcp-publisher; /tmp/mcp-publisher validate /app/server.json; if [ "$MCP_MODE" = publish ]; then /tmp/mcp-publisher login github --token "$MCP_GITHUB_TOKEN" && /tmp/mcp-publisher publish /app/server.json; fi'
 }
 
+load_local_env_securely
 "${REPO_ROOT}/scripts/qa.sh" build
 verify_manifest_parity
 

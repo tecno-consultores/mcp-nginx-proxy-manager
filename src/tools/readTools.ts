@@ -2,9 +2,12 @@
 // Copyright (C) 2026 Tecno Consultores
 
 import { z } from 'zod';
-import type { NpmClient } from '../client/npmClient.js';
+import type { NpmClient, QueryParams } from '../client/npmClient.js';
 import type { RuntimeConfig } from '../config/inventory.js';
 import { fetchAdaptiveLogSources, fetchAdaptiveLogTail } from '../logs/nginxLogReader.js';
+import { resolveConfinedOutputPath } from '../security/fileGuard.js';
+import { assertAuditScopeAllowed } from '../security/guardrails.js';
+import { validatePositiveId } from '../security/validators.js';
 import type { McpToolAnnotations, ToolProfileGroup } from '../server/toolProfiles.js';
 import { RO_LOCAL, RO_OPEN_WORLD } from '../server/toolProfiles.js';
 import { diffNpmConfig, saveGoldenSnapshot0600 } from '../services/configDiff.js';
@@ -23,7 +26,6 @@ import {
 } from '../services/docsGrounding.js';
 import { exportComplianceSarif0600 } from '../services/sarifExport.js';
 import { runNpmSecurityAudit } from '../services/securityAudit.js';
-import { validatePositiveId } from '../security/validators.js';
 import { filterClientCollection } from './collectionFilter.js';
 
 export interface ToolRuntimeContext {
@@ -35,7 +37,17 @@ export interface ToolRuntimeContext {
   readonly tlsProbeFn?: TlsProbeFn;
   readonly cveOptions?: CveCheckOptions;
   readonly principalHasMutate?: boolean;
+  readonly principalHasAudit?: boolean;
+  readonly elicitApproval?: (message: string) => Promise<boolean | null>;
   readonly nowMs: () => number;
+}
+
+export interface ToolExecutionOutput {
+  readonly ok?: boolean;
+  readonly status?: 'OK' | 'DRY_RUN' | 'ERROR';
+  readonly summary: string;
+  readonly data: Record<string, unknown>;
+  readonly warnings?: string[];
 }
 
 export interface ToolSpec {
@@ -48,12 +60,7 @@ export interface ToolSpec {
   readonly execute: (
     ctx: ToolRuntimeContext,
     args: Record<string, unknown>
-  ) => Promise<{
-    readonly status?: 'OK' | 'DRY_RUN';
-    readonly summary: string;
-    readonly data: Record<string, unknown>;
-    readonly warnings?: string[];
-  }>;
+  ) => Promise<ToolExecutionOutput>;
 }
 
 const instanceOpt = {
@@ -64,13 +71,8 @@ const instanceOpt = {
     .describe('Target NPM instance ID (defaults to default_instance).'),
 };
 
-const collectionListArgs = {
+const basePagingArgs = {
   ...instanceOpt,
-  domain: z
-    .string()
-    .optional()
-    .describe('Case-insensitive substring filter on domain_names (client-side).'),
-  enabled: z.boolean().optional().describe('Filter by enabled state (client-side).'),
   compact: z.boolean().optional().describe('Return summary fields only (default false).'),
   limit: z
     .number()
@@ -81,6 +83,21 @@ const collectionListArgs = {
     .describe('Client-side page size (1..500; NPM has no server-side paging).'),
   offset: z.number().int().min(0).optional().describe('Client-side page offset (default 0).'),
 };
+
+const domainFilterArg = {
+  domain: z
+    .string()
+    .optional()
+    .describe('Case-insensitive substring filter on domain_names (client-side).'),
+};
+
+const enabledFilterArg = {
+  enabled: z.boolean().optional().describe('Filter by enabled state (client-side).'),
+};
+
+const domainAndEnabledArgs = { ...basePagingArgs, ...domainFilterArg, ...enabledFilterArg };
+const enabledOnlyArgs = { ...basePagingArgs, ...enabledFilterArg };
+const domainOnlyArgs = { ...basePagingArgs, ...domainFilterArg };
 
 function extractCollectionOpts(args: Record<string, unknown>, compactKeys: readonly string[]) {
   const out: Record<string, unknown> = { compactKeys };
@@ -97,17 +114,19 @@ function makeCollectionTool(opts: {
   readonly title: string;
   readonly apiPath: string;
   readonly compactKeys: readonly string[];
+  readonly inputSchema?: Record<string, z.ZodType>;
+  readonly query?: QueryParams;
 }): ToolSpec {
   return {
     name: opts.name,
     title: opts.title,
-    description: `List ${opts.title.toLowerCase()} from NPM (${opts.apiPath}). NPM has no server-side paging; limit/offset/domain/enabled/compact filter client-side.`,
+    description: `List ${opts.title.toLowerCase()} from NPM (${opts.apiPath}). NPM has no server-side paging; limit/offset/compact filter client-side.`,
     group: 'sre-ro',
     annotations: RO_LOCAL,
-    inputSchema: collectionListArgs,
+    inputSchema: opts.inputSchema ?? domainAndEnabledArgs,
     execute: async (ctx, args) => {
       const client = ctx.getClient(args.instance as string | undefined);
-      const raw = await client.get<Record<string, unknown>[]>(opts.apiPath);
+      const raw = await client.get<Record<string, unknown>[]>(opts.apiPath, opts.query);
       const page = filterClientCollection(raw, extractCollectionOpts(args, opts.compactKeys));
       return {
         summary: `Returned ${page.returned}/${page.total} items from ${opts.apiPath}`,
@@ -118,16 +137,17 @@ function makeCollectionTool(opts: {
 }
 
 async function captureDeclarativeSnapshot(client: NpmClient): Promise<Record<string, unknown>> {
-  const [proxyHosts, redirectionHosts, deadHosts, streams, accessLists, settings] =
+  const [version, proxyHosts, redirectionHosts, deadHosts, streams, accessLists, settings] =
     await Promise.all([
+      client.getVersion(),
       client.get<unknown[]>('/nginx/proxy-hosts'),
       client.get<unknown[]>('/nginx/redirection-hosts'),
       client.get<unknown[]>('/nginx/dead-hosts'),
       client.get<unknown[]>('/nginx/streams'),
-      client.get<unknown[]>('/nginx/access-lists'),
+      client.get<unknown[]>('/nginx/access-lists', { expand: 'items,clients' }),
       client.get<unknown[]>('/settings'),
     ]);
-  return { proxyHosts, redirectionHosts, deadHosts, streams, accessLists, settings };
+  return { version, proxyHosts, redirectionHosts, deadHosts, streams, accessLists, settings };
 }
 
 function buildCoreInventoryTools(): ToolSpec[] {
@@ -227,6 +247,7 @@ function buildCoreInventoryTools(): ToolSpec[] {
       name: 'npm_list_streams',
       title: 'List TCP/UDP Streams',
       apiPath: '/nginx/streams',
+      inputSchema: enabledOnlyArgs,
       compactKeys: [
         'id',
         'incoming_port',
@@ -242,6 +263,7 @@ function buildCoreInventoryTools(): ToolSpec[] {
       name: 'npm_list_certificates',
       title: 'List SSL Certificates',
       apiPath: '/nginx/certificates',
+      inputSchema: domainOnlyArgs,
       compactKeys: ['id', 'provider', 'nice_name', 'domain_names', 'expires_on'],
     }),
   ];
@@ -267,6 +289,8 @@ function buildAuxiliaryReadTools(): ToolSpec[] {
       name: 'npm_list_access_lists',
       title: 'List Access Lists',
       apiPath: '/nginx/access-lists',
+      inputSchema: basePagingArgs,
+      query: { expand: 'items,clients' },
       compactKeys: ['id', 'name', 'satisfy_any', 'pass_auth'],
     }),
     {
@@ -291,6 +315,7 @@ function buildAuxiliaryReadTools(): ToolSpec[] {
       annotations: RO_LOCAL,
       inputSchema: { ...instanceOpt, limit: z.number().int().min(1).max(200).optional() },
       execute: async (ctx, args) => {
+        assertAuditScopeAllowed(ctx.principalHasAudit);
         const entries = await ctx
           .getClient(args.instance as string | undefined)
           .get<unknown[]>('/audit-log');
@@ -359,34 +384,50 @@ function buildAuxiliaryReadTools(): ToolSpec[] {
   ];
 }
 
+function resolveOptionalConfinedFile(
+  outputDir: string | undefined,
+  raw: unknown
+): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  return resolveConfinedOutputPath({ outputDir, requestedPath: raw });
+}
+
+function extractDiffOpts(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
+  const pubKey =
+    resolveOptionalConfinedFile(ctx.runtime.outputDir, args.ed25519_public_key_path) ??
+    ctx.runtime.baselinePubkeyPath;
+  const sigPath = resolveOptionalConfinedFile(ctx.runtime.outputDir, args.signature_file_path);
+  return {
+    ...(typeof args.expected_sha256 === 'string' ? { expectedSha256: args.expected_sha256 } : {}),
+    ...(sigPath !== undefined ? { signatureFilePath: sigPath } : {}),
+    ...(pubKey !== undefined ? { ed25519PublicKeyPath: pubKey } : {}),
+  };
+}
+
 async function executeDiffConfigTool(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
+  assertAuditScopeAllowed(ctx.principalHasAudit);
+  const isSave = args.mode === 'save_golden';
+  const baselinePath = resolveConfinedOutputPath({
+    outputDir: ctx.runtime.outputDir,
+    requestedPath: args.baseline_path as string,
+    createBase: isSave,
+  });
   const live = await captureDeclarativeSnapshot(ctx.getClient(args.instance as string | undefined));
-  const baselinePath = args.baseline_path as string;
-  if (args.mode === 'save_golden') {
+  if (isSave) {
     const saved = saveGoldenSnapshot0600(baselinePath, live);
     return {
       summary: `Saved 0600 golden snapshot to ${saved.filePath}.`,
       data: saved as unknown as Record<string, unknown>,
     };
   }
-  const diff = diffNpmConfig(baselinePath, live, extractDiffOpts(args));
+  const diff = diffNpmConfig(baselinePath, live, extractDiffOpts(ctx, args));
   return {
     summary: diff.drifted
       ? `Detected ${diff.changes.length} config drift change(s).`
       : 'Zero configuration drift detected.',
     data: diff as unknown as Record<string, unknown>,
-  };
-}
-
-function extractDiffOpts(args: Record<string, unknown>) {
-  return {
-    ...(typeof args.expected_sha256 === 'string' ? { expectedSha256: args.expected_sha256 } : {}),
-    ...(typeof args.signature_file_path === 'string'
-      ? { signatureFilePath: args.signature_file_path }
-      : {}),
-    ...(typeof args.ed25519_public_key_path === 'string'
-      ? { ed25519PublicKeyPath: args.ed25519_public_key_path }
-      : {}),
   };
 }
 
@@ -457,11 +498,12 @@ function buildDiagnosticsAndSecOpsTools(): ToolSpec[] {
       name: 'npm_audit_security',
       title: 'Run NPM Security Posture Audit',
       description:
-        'Evaluate 20 deterministic Nginx Proxy Manager hardening checks across hosts, certs, access lists, streams, and settings.',
+        'Evaluate 21 deterministic Nginx Proxy Manager hardening checks across hosts, certs, access lists, streams, and settings.',
       group: 'sre-ro',
       annotations: RO_LOCAL,
       inputSchema: instanceOpt,
       execute: async (ctx, args) => {
+        assertAuditScopeAllowed(ctx.principalHasAudit);
         const report = await runNpmSecurityAudit(
           ctx.getClient(args.instance as string | undefined),
           ctx.nowMs()
@@ -481,6 +523,7 @@ function buildDiagnosticsAndSecOpsTools(): ToolSpec[] {
       annotations: RO_OPEN_WORLD,
       inputSchema: { ...instanceOpt, query_nvd: z.boolean().optional() },
       execute: async (ctx, args) => {
+        assertAuditScopeAllowed(ctx.principalHasAudit);
         const v = await ctx.getClient(args.instance as string | undefined).getVersion();
         const verStr = `${v.major}.${v.minor}.${v.revision}`;
         const report = await checkNpmCves(verStr, {
@@ -498,7 +541,7 @@ function buildDiagnosticsAndSecOpsTools(): ToolSpec[] {
       name: 'npm_diff_config',
       title: 'Diff Signed Declarative Config',
       description:
-        'Save or compare canonicalized volatile-stripped NPM fleet snapshots with SHA-256 and optional Ed25519 signature verification.',
+        'Save or compare canonicalized volatile-stripped NPM fleet snapshots confined inside NPM_OUTPUT_DIR with SHA-256 and optional Ed25519 signature verification.',
       group: 'sre-ro',
       annotations: {
         readOnlyHint: false,
@@ -520,7 +563,7 @@ function buildDiagnosticsAndSecOpsTools(): ToolSpec[] {
       name: 'npm_export_compliance_sarif',
       title: 'Export Compliance SARIF 2.1.0',
       description:
-        'Run the 20-check security posture audit and write local 0600 SARIF 2.1.0 + .sha256 sidecar (SEC-06 redacted, zero outbound push).',
+        'Run the 21-check security posture audit and write local 0600 SARIF 2.1.0 + .sha256 sidecar confined inside NPM_OUTPUT_DIR.',
       group: 'sre-ro',
       annotations: {
         readOnlyHint: false,
@@ -528,13 +571,22 @@ function buildDiagnosticsAndSecOpsTools(): ToolSpec[] {
         idempotentHint: false,
         openWorldHint: false,
       },
-      inputSchema: { ...instanceOpt, output_dir: z.string().min(1) },
+      inputSchema: { ...instanceOpt, output_dir: z.string().min(1).optional() },
       execute: async (ctx, args) => {
+        assertAuditScopeAllowed(ctx.principalHasAudit);
+        const requested =
+          typeof args.output_dir === 'string' ? args.output_dir : (ctx.runtime.outputDir ?? '');
+        const confinedDir = resolveConfinedOutputPath({
+          outputDir: ctx.runtime.outputDir,
+          requestedPath: requested,
+          allowBaseItself: true,
+          createBase: true,
+        });
         const report = await runNpmSecurityAudit(
           ctx.getClient(args.instance as string | undefined),
           ctx.nowMs()
         );
-        const exported = exportComplianceSarif0600(args.output_dir as string, report);
+        const exported = exportComplianceSarif0600(confinedDir, report);
         return {
           summary: `Exported SARIF 2.1.0 (${exported.findingCount} finding(s)) to ${exported.sarifPath}.`,
           data: exported as unknown as Record<string, unknown>,
@@ -566,6 +618,7 @@ function buildDocsGroundingTools(): ToolSpec[] {
           {
             query: args.query as string,
             offline: ctx.runtime.offline,
+            ...(typeof args.instance === 'string' ? { instance: args.instance } : {}),
             ...(typeof args.category === 'string' ? { category: args.category } : {}),
             ...(args.kind ? { kind: args.kind as 'all' | 'guide' | 'api' } : {}),
             ...(typeof args.max_results === 'number' ? { max_results: args.max_results } : {}),

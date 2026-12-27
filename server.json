@@ -3,7 +3,7 @@
   "name": "io.github.tecno-consultores/mcp-nginx-proxy-manager",
   "title": "Nginx Proxy Manager MCP (Zero-Trust Fleet & Safe Mode)",
   "description": "Zero-trust MCP server for Nginx Proxy Manager fleets over /api with Safe Mode & official docs.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "websiteUrl": "https://github.com/tecno-consultores/mcp-nginx-proxy-manager",
   "repository": {
     "url": "https://github.com/tecno-consultores/mcp-nginx-proxy-manager",
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "@sinfallas/mcp-nginx-proxy-manager",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "transport": {
         "type": "stdio"
       },
@@ -65,6 +65,12 @@
           "isRequired": false,
           "isSecret": false,
           "default": "false"
+        },
+        {
+          "name": "NPM_OUTPUT_DIR",
+          "description": "Confined output directory for local 0600 file tools (npm_diff_config, npm_export_compliance_sarif, npm_download_certificate)",
+          "isRequired": false,
+          "isSecret": false
         }
       ]
     }

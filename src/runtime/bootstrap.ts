@@ -4,24 +4,40 @@
 import type { AddressInfo } from 'node:net';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { loadRuntimeConfig, type RuntimeConfig } from '../config/inventory.js';
-import { readSecureTextFile } from '../security/fileGuard.js';
+import type { NpmClient } from '../client/npmClient.js';
+import { loadRuntimeConfig, type RuntimeConfig, type ToolsetProfile } from '../config/inventory.js';
+import { NpmConfigError } from '../security/errors.js';
 import { createNdjsonAuditSink, HttpSlidingWindowRateLimiter } from '../security/httpSecurity.js';
-import { assertHttpAuthConfigured, type HttpAuthConfig } from '../security/rbac.js';
+import type { JwtSupportedAlg } from '../security/jwtVerifier.js';
+import {
+  NPM_TOOLSET_PROFILES,
+  OPERATOR_ROLES,
+  prepareHttpAuthConfig,
+  type HttpAuthConfig,
+  type OperatorRole,
+} from '../security/rbac.js';
 import {
   createStreamableHttpServer,
   LOOPBACK_V4,
   type CertExpiryMetricSample,
+  type CertMetricsProvider,
   type StreamableHttpServerOptions,
 } from '../server/httpServer.js';
-import { createNpmMcpServer, type NpmMcpServerOptions } from '../server/mcpServer.js';
+import {
+  buildClientsMap,
+  createNpmMcpServer,
+  type NpmMcpServerOptions,
+} from '../server/mcpServer.js';
 
 export type TransportMode = 'stdio' | 'http';
 export type EnvMap = Readonly<Record<string, string | undefined>>;
 
+export const DEFAULT_CERT_METRICS_TTL_MS = 60_000;
+
 export interface HttpRuntimeEnvConfig {
   readonly host: string;
   readonly port: number;
+  readonly certMetricsTtlMs: number;
   readonly auth?: HttpAuthConfig;
   readonly allowedHosts?: readonly string[];
   readonly allowedClientCidrs?: readonly string[];
@@ -37,9 +53,9 @@ export interface StartRuntimeOptions {
   readonly stdioTransport?: Transport;
   readonly serverDeps?: Omit<
     NpmMcpServerOptions,
-    'runtime' | 'profileOverride' | 'principalHasMutate'
+    'runtime' | 'profileOverride' | 'principalHasMutate' | 'principalHasAudit'
   >;
-  readonly getCertMetrics?: () => readonly CertExpiryMetricSample[];
+  readonly getCertMetrics?: CertMetricsProvider;
 }
 
 export interface RunningMcpRuntime {
@@ -48,6 +64,9 @@ export interface RunningMcpRuntime {
   readonly port?: number;
   readonly close: () => Promise<void>;
 }
+
+const ROLE_SET: ReadonlySet<string> = new Set(OPERATOR_ROLES);
+const PROFILE_SET: ReadonlySet<string> = new Set(NPM_TOOLSET_PROFILES);
 
 function getEnv(env: EnvMap, key: string): string | undefined {
   const val = new Map(Object.entries(env)).get(key)?.trim();
@@ -66,12 +85,57 @@ function parseCsv(raw: string | undefined): readonly string[] | undefined {
 }
 
 function parseHttpPort(raw: string | undefined): number {
-  const n = Number(raw ?? '3000');
-  return Number.isInteger(n) && n >= 0 && n <= 65_535 ? n : 3000;
+  if (raw === undefined) {
+    return 3000;
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > 65_535) {
+    throw new NpmConfigError(`Invalid MCP_HTTP_PORT "${raw}" (expected integer 0..65535).`);
+  }
+  return n;
 }
 
-function parseJwtAlg(raw: string | undefined): 'ES256' | 'RS256' | undefined {
-  return raw === 'ES256' || raw === 'RS256' ? raw : undefined;
+function parseCertMetricsTtl(raw: string | undefined): number {
+  if (raw === undefined) {
+    return DEFAULT_CERT_METRICS_TTL_MS;
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1_000 || n > 3_600_000) {
+    throw new NpmConfigError(
+      `Invalid MCP_HTTP_CERT_METRICS_TTL_MS "${raw}" (expected integer 1000..3600000).`
+    );
+  }
+  return n;
+}
+
+function parseJwtAlg(raw: string | undefined): JwtSupportedAlg | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (raw !== 'ES256' && raw !== 'RS256') {
+    throw new NpmConfigError(`Invalid MCP_JWT_ALG "${raw}" (expected ES256 or RS256).`);
+  }
+  return raw;
+}
+
+function parseStaticRole(raw: string | undefined): OperatorRole | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!ROLE_SET.has(raw)) {
+    throw new NpmConfigError(`Invalid MCP_HTTP_STATIC_ROLE "${raw}".`);
+  }
+  return raw as OperatorRole;
+}
+
+function parseStaticProfile(raw: string | undefined): ToolsetProfile | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!PROFILE_SET.has(raw)) {
+    throw new NpmConfigError(`Invalid MCP_HTTP_STATIC_PROFILE "${raw}".`);
+  }
+  return raw as ToolsetProfile;
 }
 
 function assignDefined<T extends object>(
@@ -99,6 +163,8 @@ function parseJwtFields(env: EnvMap): Partial<HttpAuthConfig> {
 function parseHttpAuthFromEnv(env: EnvMap): HttpAuthConfig | undefined {
   const auth = assignDefined<HttpAuthConfig>({ ...parseJwtFields(env), env }, [
     ['bearerToken', getEnv(env, 'MCP_HTTP_TOKEN')],
+    ['defaultRole', parseStaticRole(getEnv(env, 'MCP_HTTP_STATIC_ROLE'))],
+    ['defaultToolsetProfile', parseStaticProfile(getEnv(env, 'MCP_HTTP_STATIC_PROFILE'))],
     ['scopedTokensFile', getEnv(env, 'MCP_RBAC_TOKENS_FILE')],
   ]);
   return Object.keys(auth).length > 1 ? auth : undefined;
@@ -109,6 +175,7 @@ export function loadHttpServerConfigFromEnv(env: EnvMap = process.env): HttpRunt
     {
       host: getEnv(env, 'MCP_HTTP_HOST') ?? LOOPBACK_V4,
       port: parseHttpPort(getEnv(env, 'MCP_HTTP_PORT')),
+      certMetricsTtlMs: parseCertMetricsTtl(getEnv(env, 'MCP_HTTP_CERT_METRICS_TTL_MS')),
     },
     [
       ['auth', parseHttpAuthFromEnv(env)],
@@ -119,17 +186,67 @@ export function loadHttpServerConfigFromEnv(env: EnvMap = process.env): HttpRunt
   );
 }
 
-function preloadAuthSecrets(auth: HttpAuthConfig): HttpAuthConfig {
-  const preloadedScopedTokensRaw = auth.scopedTokensFile
-    ? readSecureTextFile(auth.scopedTokensFile)
-    : undefined;
-  const preloadedJwtPublicKeyPem = auth.jwtPubkeyFile
-    ? readSecureTextFile(auth.jwtPubkeyFile)
-    : undefined;
-  return assignDefined<HttpAuthConfig>({ ...auth }, [
-    ['preloadedScopedTokensRaw', preloadedScopedTokensRaw],
-    ['preloadedJwtPublicKeyPem', preloadedJwtPublicKeyPem],
-  ]);
+function formatCertFallbackId(rawId: unknown): string {
+  return typeof rawId === 'number' || typeof rawId === 'string'
+    ? `cert-${String(rawId)}`
+    : 'cert-unknown';
+}
+
+function firstNonEmptyDomain(domains: unknown): string | undefined {
+  if (!Array.isArray(domains)) {
+    return undefined;
+  }
+  return domains.find((d): d is string => typeof d === 'string' && d.length > 0);
+}
+
+function extractSamplesForCert(
+  instanceId: string,
+  cert: Record<string, unknown>
+): CertExpiryMetricSample[] {
+  const expMs = typeof cert.expires_on === 'string' ? Date.parse(cert.expires_on) : Number.NaN;
+  if (Number.isNaN(expMs)) {
+    return [];
+  }
+  const domain = firstNonEmptyDomain(cert.domain_names) ?? formatCertFallbackId(cert.id);
+  return [{ instance: instanceId, domain, expiresEpochSeconds: Math.floor(expMs / 1000) }];
+}
+
+async function fetchInstanceCertSamples(client: NpmClient): Promise<CertExpiryMetricSample[]> {
+  try {
+    const certs = await client.get<Record<string, unknown>[]>('/nginx/certificates');
+    return Array.isArray(certs)
+      ? certs.flatMap((c) => extractSamplesForCert(client.config.id, c))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function createCertMetricsCollector(
+  clients: ReadonlyMap<string, NpmClient>,
+  ttlMs: number = DEFAULT_CERT_METRICS_TTL_MS,
+  nowMs: () => number = Date.now
+): CertMetricsProvider {
+  let cached: readonly CertExpiryMetricSample[] = [];
+  let cachedAtMs = 0;
+  let inFlight: Promise<readonly CertExpiryMetricSample[]> | null = null;
+
+  return () => {
+    const now = nowMs();
+    if (cachedAtMs > 0 && now - cachedAtMs < ttlMs) {
+      return cached;
+    }
+    inFlight ??= Promise.all([...clients.values()].map(fetchInstanceCertSamples))
+      .then((groups) => {
+        cached = groups.flat();
+        cachedAtMs = nowMs();
+        return cached;
+      })
+      .finally(() => {
+        inFlight = null;
+      });
+    return inFlight;
+  };
 }
 
 async function startStdio(
@@ -143,30 +260,49 @@ async function startStdio(
     mode: 'stdio',
     close: async () => {
       await created.server.close();
+      await created.closeClients();
     },
   };
 }
 
-function buildStreamableHttpOptions(
-  runtime: RuntimeConfig,
+function buildHttpOptionalEntries(
   httpCfg: HttpRuntimeEnvConfig,
-  validatedAuth: HttpAuthConfig,
-  options: StartRuntimeOptions
-): StreamableHttpServerOptions {
+  validatedAuth: HttpAuthConfig
+): Array<[keyof StreamableHttpServerOptions, unknown]> {
+  const auditSink = httpCfg.auditLogPath ? createNdjsonAuditSink(httpCfg.auditLogPath) : undefined;
+  const authServers = validatedAuth.jwtIssuer ? [validatedAuth.jwtIssuer] : undefined;
+  return [
+    ['allowedHosts', httpCfg.allowedHosts],
+    ['allowedClientCidrs', httpCfg.allowedClientCidrs],
+    ['auditSink', auditSink],
+    ['authorizationServers', authServers],
+  ];
+}
+
+function buildStreamableHttpOptions(params: {
+  readonly runtime: RuntimeConfig;
+  readonly httpCfg: HttpRuntimeEnvConfig;
+  readonly validatedAuth: HttpAuthConfig;
+  readonly sharedClients: ReadonlyMap<string, NpmClient>;
+  readonly options: StartRuntimeOptions;
+}): StreamableHttpServerOptions {
+  const serverDeps = { ...(params.options.serverDeps ?? {}), clients: params.sharedClients };
+  const certMetrics =
+    params.options.getCertMetrics ??
+    createCertMetricsCollector(
+      params.sharedClients,
+      params.httpCfg.certMetricsTtlMs,
+      serverDeps.nowMs
+    );
   return assignDefined<StreamableHttpServerOptions>(
     {
-      runtime,
-      auth: validatedAuth,
+      runtime: params.runtime,
+      auth: params.validatedAuth,
       rateLimiter: new HttpSlidingWindowRateLimiter(),
+      serverDeps,
+      getCertMetrics: certMetrics,
     },
-    [
-      ['serverDeps', options.serverDeps],
-      ['allowedHosts', httpCfg.allowedHosts],
-      ['allowedClientCidrs', httpCfg.allowedClientCidrs],
-      ['auditSink', httpCfg.auditLogPath ? createNdjsonAuditSink(httpCfg.auditLogPath) : undefined],
-      ['authorizationServers', validatedAuth.jwtIssuer ? [validatedAuth.jwtIssuer] : undefined],
-      ['getCertMetrics', options.getCertMetrics],
-    ]
+    buildHttpOptionalEntries(params.httpCfg, params.validatedAuth)
   );
 }
 
@@ -184,15 +320,45 @@ function listenHttpServer(
   });
 }
 
+function createHttpCloseHandler(
+  httpServer: ReturnType<typeof createStreamableHttpServer>,
+  sharedClients: ReadonlyMap<string, NpmClient>,
+  ownsClients: boolean
+): () => Promise<void> {
+  return async () => {
+    await new Promise<void>((resolve, reject) => {
+      httpServer.close((err) => (err ? reject(err) : resolve()));
+    });
+    if (ownsClients) {
+      await Promise.all([...sharedClients.values()].map((c) => c.close()));
+    }
+  };
+}
+
+function resolveSharedHttpClients(
+  runtime: RuntimeConfig,
+  options: StartRuntimeOptions
+): { readonly clients: ReadonlyMap<string, NpmClient>; readonly ownsClients: boolean } {
+  const provided = options.serverDeps?.clients;
+  if (provided) {
+    return { clients: provided, ownsClients: false };
+  }
+  return {
+    clients: buildClientsMap(runtime, options.serverDeps?.clientDeps),
+    ownsClients: true,
+  };
+}
+
 async function startHttp(
   runtime: RuntimeConfig,
   env: EnvMap,
   options: StartRuntimeOptions
 ): Promise<RunningMcpRuntime> {
   const httpCfg = loadHttpServerConfigFromEnv(env);
-  const validatedAuth = preloadAuthSecrets(assertHttpAuthConfigured(httpCfg.auth));
+  const validatedAuth = prepareHttpAuthConfig(httpCfg.auth);
+  const { clients: sharedClients, ownsClients } = resolveSharedHttpClients(runtime, options);
   const httpServer = createStreamableHttpServer(
-    buildStreamableHttpOptions(runtime, httpCfg, validatedAuth, options)
+    buildStreamableHttpOptions({ runtime, httpCfg, validatedAuth, sharedClients, options })
   );
   const bindHost = options.hostOverride ?? httpCfg.host;
   const port = await listenHttpServer(httpServer, bindHost, options.portOverride ?? httpCfg.port);
@@ -200,10 +366,7 @@ async function startHttp(
     mode: 'http',
     host: bindHost,
     port,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
-        httpServer.close((err) => (err ? reject(err) : resolve()));
-      }),
+    close: createHttpCloseHandler(httpServer, sharedClients, ownsClients),
   };
 }
 

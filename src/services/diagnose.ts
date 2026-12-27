@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Tecno Consultores
 
+import * as dns from 'node:dns';
+import * as net from 'node:net';
 import * as tls from 'node:tls';
 import type { NpmClient } from '../client/npmClient.js';
 import { buildLetsEncryptPayload } from '../client/versionCompat.js';
 import type { RuntimeConfig } from '../config/inventory.js';
-import { NpmTransportError, NpmValidationError } from '../security/errors.js';
-import { assertAdvancedConfigAllowed, assertWriteGates } from '../security/guardrails.js';
-import { redactOutbound } from '../security/redactor.js';
+import { NpmSecurityError, NpmTransportError, NpmValidationError } from '../security/errors.js';
+import { assertIncomingProtectedDomainsClear, assertWriteGates } from '../security/guardrails.js';
+import { isLinkLocalOrMetadataIp } from '../security/ipCidr.js';
+import { redactErrorMessage, redactOutbound } from '../security/redactor.js';
+import type { DnsLookupAllFn } from '../security/ssrfGuard.js';
 import {
   validateDomainNames,
   validateForwardScheme,
@@ -16,11 +20,20 @@ import {
   validatePositiveId,
 } from '../security/validators.js';
 
+export interface TlsProbeResult {
+  readonly validTo?: string;
+  readonly authorized: boolean;
+  readonly error?: string;
+}
+
 export type TlsProbeFn = (
   targetHost: string,
   sniDomain: string,
-  port: number
-) => Promise<{ readonly validTo?: string; readonly authorized: boolean; readonly error?: string }>;
+  port: number,
+  timeoutMs?: number
+) => Promise<TlsProbeResult>;
+
+const EXPIRY_TOLERANCE_MS = 1000;
 
 function normalize(domain: string): string {
   return domain.trim().toLowerCase().replace(/\.$/, '');
@@ -209,48 +222,98 @@ function collectExpiringSummaries(
     .map((e) => e.summary);
 }
 
-/* v8 ignore start */
-async function defaultTlsProbe(
+export async function defaultTlsProbe(
   targetHost: string,
   sniDomain: string,
-  port: number
-): Promise<{ readonly validTo?: string; readonly authorized: boolean; readonly error?: string }> {
+  port: number,
+  timeoutMs = 5000
+): Promise<TlsProbeResult> {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: TlsProbeResult): void => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      }
+    };
     const socket = tls.connect(
-      { host: targetHost, port, servername: sniDomain, rejectUnauthorized: true, timeout: 5000 },
+      {
+        host: targetHost,
+        port,
+        servername: sniDomain,
+        rejectUnauthorized: true,
+        timeout: timeoutMs,
+      },
       () => {
         const cert = socket.getPeerCertificate();
         socket.end();
-        resolve({
+        finish({
           authorized: socket.authorized,
           ...(cert.valid_to ? { validTo: cert.valid_to } : {}),
         });
       }
     );
+    const onTimeout = (): void => {
+      socket.destroy();
+      finish({ authorized: false, error: `TLS probe timed out after ${timeoutMs}ms` });
+    };
+    const timer = setTimeout(onTimeout, timeoutMs);
+    timer.unref();
+    socket.setTimeout(timeoutMs);
+    socket.on('timeout', onTimeout);
     socket.on('error', (err: Error) => {
-      resolve({ authorized: false, error: err.message });
+      finish({ authorized: false, error: redactErrorMessage(err.message) });
     });
   });
 }
-/* v8 ignore stop */
 
 function compareExpiryDates(configuredMs: number, servedMs: number): string {
-  if (servedMs < configuredMs) {
-    return 'served_expires_earlier';
+  if (Math.abs(servedMs - configuredMs) <= EXPIRY_TOLERANCE_MS) {
+    return 'expiry_matches';
   }
-  return servedMs > configuredMs ? 'served_expires_later' : 'expiry_matches';
+  return servedMs < configuredMs ? 'served_expires_earlier' : 'served_expires_later';
 }
 
 function assertConcreteTlsInputs(options: {
   readonly certificateId: number;
   readonly domain: string;
   readonly probeHost: string;
-}): void {
+  readonly port?: number | undefined;
+}): number {
   validatePositiveId(options.certificateId, 'certificate_id');
   validateHostOrIp(options.probeHost, 'probe_host');
   validateDomainNames([options.domain]);
   if (options.domain.startsWith('*.')) {
     throw new NpmValidationError('Use a concrete TLS hostname, not a wildcard');
+  }
+  return validatePort(options.port ?? 443, 'port');
+}
+
+function hasUnsafeProbeRecords(records: readonly { readonly address: string }[]): boolean {
+  return records.length === 0 || records.some((r) => isLinkLocalOrMetadataIp(r.address));
+}
+
+async function assertProbeHostNotMetadata(
+  probeHost: string,
+  lookupFn?: DnsLookupAllFn
+): Promise<void> {
+  if (net.isIP(probeHost) !== 0) {
+    if (isLinkLocalOrMetadataIp(probeHost)) {
+      throw new NpmSecurityError(
+        `Refusing TLS probe against link-local or cloud metadata IP "${probeHost}".`,
+        'TLS_PROBE_BLOCKED'
+      );
+    }
+    return;
+  }
+  const resolver = lookupFn ?? ((h: string) => dns.promises.lookup(h, { all: true }));
+  const records = await resolver(probeHost);
+  if (hasUnsafeProbeRecords(records)) {
+    throw new NpmSecurityError(
+      `Refusing TLS probe: host "${probeHost}" resolved to no public/LAN IP or link-local/metadata IP.`,
+      'TLS_PROBE_BLOCKED'
+    );
   }
 }
 
@@ -269,6 +332,14 @@ function resolveCertConfiguredExpiry(
   return { expiryMs: configuredMs };
 }
 
+function shouldCheckMetadataHost(options: {
+  readonly probeHost: string;
+  readonly probeFn?: TlsProbeFn | undefined;
+  readonly dnsLookupFn?: DnsLookupAllFn | undefined;
+}): boolean {
+  return net.isIP(options.probeHost) !== 0 || !options.probeFn || Boolean(options.dnsLookupFn);
+}
+
 export async function verifyTlsDeployment(
   client: NpmClient,
   options: {
@@ -276,10 +347,15 @@ export async function verifyTlsDeployment(
     readonly domain: string;
     readonly probeHost: string;
     readonly port?: number | undefined;
+    readonly timeoutMs?: number | undefined;
     readonly probeFn?: TlsProbeFn | undefined;
+    readonly dnsLookupFn?: DnsLookupAllFn | undefined;
   }
 ): Promise<Record<string, unknown>> {
-  assertConcreteTlsInputs(options);
+  const port = assertConcreteTlsInputs(options);
+  if (shouldCheckMetadataHost(options)) {
+    await assertProbeHostNotMetadata(options.probeHost, options.dnsLookupFn);
+  }
   const cert = await client.get<Record<string, unknown>>(
     `/nginx/certificates/${options.certificateId}`
   );
@@ -290,7 +366,8 @@ export async function verifyTlsDeployment(
   const probe = await (options.probeFn ?? defaultTlsProbe)(
     options.probeHost,
     options.domain,
-    options.port ?? 443
+    port,
+    options.timeoutMs
   );
   return evaluateProbeOutcome(check.expiryMs!, probe);
 }
@@ -337,6 +414,7 @@ export interface CreateProxyWithLeInput {
   readonly propagationSeconds?: number;
   readonly accessListId?: number;
   readonly dryRun?: boolean;
+  readonly principalHasMutate?: boolean;
 }
 
 function buildOneShotProxyPayload(
@@ -390,7 +468,12 @@ export async function createProxyHostWithLetsEncrypt(
   validateForwardScheme(input.forwardScheme);
   validateHostOrIp(input.forwardHost, 'forward_host');
   validatePort(input.forwardPort, 'forward_port');
-  assertAdvancedConfigAllowed(runtime, '');
+  assertIncomingProtectedDomainsClear(
+    runtime,
+    client.config,
+    input.domainNames,
+    'POST /nginx/proxy-hosts'
+  );
   const version = await client.getVersion();
   const certPayload = buildLetsEncryptPayload(version, input);
   const previewProxy = buildOneShotProxyPayload(client, input, '<created_certificate_id>');
@@ -403,12 +486,18 @@ export async function createProxyHostWithLetsEncrypt(
       ],
     };
   }
-  assertWriteGates({ runtime, instance: client.config });
+  assertWriteGates({
+    runtime,
+    instance: client.config,
+    ...(input.principalHasMutate !== undefined
+      ? { principalHasMutate: input.principalHasMutate }
+      : {}),
+  });
   return executeOneShotCertAndHost(client, certPayload, input);
 }
 
 function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return redactErrorMessage(err instanceof Error ? err.message : String(err));
 }
 
 async function buildCertStepFailure(

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Tecno Consultores
 
+import * as fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   CLI_SUBCOMMANDS,
@@ -14,7 +15,6 @@ import {
   runInstallSkillCommand,
   runMcpConfigCommand,
   runUninstallCommand,
-  runUpgradeCommand,
   type CliAsyncDeps,
 } from './cli/commands.js';
 import { runUpgradeCommandAsync } from './cli/upgrade.js';
@@ -30,9 +30,10 @@ import {
   EXIT_OK,
   EXIT_RUNTIME,
   EXIT_SECURITY,
+  NpmConfigError,
   NpmMcpError,
 } from './security/errors.js';
-import { assertHttpAuthConfigured } from './security/rbac.js';
+import { prepareHttpAuthConfig } from './security/rbac.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from './version.js';
 
 export { CLI_SUBCOMMANDS, formatInventoryTemplate };
@@ -56,6 +57,7 @@ export interface CliIo {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly deps?: CliAsyncDeps;
   readonly startRuntime?: (opts: StartRuntimeOptions) => Promise<RunningMcpRuntime>;
+  readonly onRuntimeStarted?: (running: RunningMcpRuntime) => void;
 }
 
 export function formatHelpText(): string {
@@ -70,16 +72,27 @@ export function formatHelpText(): string {
     'Commands:',
     '  serve [--stdio | --http] [--host <ip>] [--port <n>] [--check]  Start MCP server or check config',
     '  doctor [--live] [--offline]                                    Validate config, 0600 files & probes',
-    '  init-inventory [--output <path>]                               Print or write 0600 YAML template',
+    '  init-inventory [--output <path>] [--force]                     Print or write 0600 YAML template',
     '  install-skill [--dir <path>]                                   Install bundled <20 KB SKILL.md',
     '  mcp-config (print-config)                                      Print zero-trust MCP client JSON',
-    '  export-compliance --output-dir <dir> [--offline-baseline]      Export 0600 SARIF 2.1.0 + .sha256',
+    '  export-compliance --output-dir <dir> [--from-snapshot <file>]  Export 0600 SARIF 2.1.0 + .sha256',
     '  upgrade [--cache-only] [--dir <path>] [--offline] [--dry-run] [--json]  Prune stale npx caches & check updates',
     '  uninstall                                                      Show clean uninstall instructions',
     '  completion [bash|zsh|fish]                                     Generate shell completion script',
     '  --version                                                      Print package version',
     '  --help                                                         Show this help message',
   ].join('\n');
+}
+
+export function isInvokedDirectly(moduleUrl: string, argv1: string | undefined): boolean {
+  if (!argv1) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(fileURLToPath(moduleUrl)) === fs.realpathSync(argv1);
+  } catch {
+    return false;
+  }
 }
 
 function assertNoSecretFlags(args: readonly string[]): void {
@@ -110,7 +123,6 @@ function handleStaticSyncCommand(cmd: string, args: readonly string[], io: CliIo
     'install-skill': () => runInstallSkillCommand(args, io),
     'mcp-config': () => runMcpConfigCommand(io),
     'print-config': () => runMcpConfigCommand(io),
-    upgrade: () => runUpgradeCommand(io),
     uninstall: () => runUninstallCommand(io),
     completion: () => runCompletionCommand(args, io),
   };
@@ -124,13 +136,16 @@ function parseOptionalPortFlag(args: readonly string[]): number | undefined {
     return undefined;
   }
   const port = Number(raw);
-  return Number.isInteger(port) && port >= 0 && port <= 65_535 ? port : undefined;
+  if (!Number.isInteger(port) || port < 0 || port > 65_535) {
+    throw new NpmConfigError(`Invalid --port "${raw}" (expected integer 0..65535).`);
+  }
+  return port;
 }
 
 function runServeCheck(mode: 'stdio' | 'http', io: CliIo): Promise<number> {
   loadRuntimeConfig(io.env);
   if (mode === 'http') {
-    assertHttpAuthConfigured(loadHttpServerConfigFromEnv(io.env).auth);
+    prepareHttpAuthConfig(loadHttpServerConfigFromEnv(io.env).auth);
   }
   return runDoctorCommand(['--offline'], io, io.deps);
 }
@@ -150,27 +165,37 @@ function buildServeStartOpts(
   };
 }
 
-async function runServeCommand(args: readonly string[], io: CliIo): Promise<number> {
-  const mode = args.includes('--http') ? 'http' : 'stdio';
-  if (args.includes('--check')) {
-    return runServeCheck(mode, io);
-  }
+async function launchServeRuntime(
+  mode: 'stdio' | 'http',
+  args: readonly string[],
+  io: CliIo
+): Promise<number> {
   const starter = io.startRuntime ?? startMcpRuntime;
   const running = await starter(buildServeStartOpts(mode, args, io));
+  io.onRuntimeStarted?.(running);
   if (running.mode === 'http') {
     io.stderr(`[mcp-nginx-proxy-manager] HTTP listening on ${running.host}:${running.port}`);
   }
   return EXIT_OK;
 }
 
+async function runServeCommand(args: readonly string[], io: CliIo): Promise<number> {
+  const mode = args.includes('--http') ? 'http' : 'stdio';
+  if (args.includes('--check')) {
+    return runServeCheck(mode, io);
+  }
+  return launchServeRuntime(mode, args, io);
+}
+
 function dispatchUpgradeAsync(args: readonly string[], io: CliIo): Promise<number> {
+  const quiet = args.includes('--json');
   return runUpgradeCommandAsync(args, io, {
     homeDir: io.deps?.homeDir,
     npmFetchFn: io.deps?.npmFetchFn,
     npmDnsLookupFn: io.deps?.npmDnsLookupFn,
     currentVersion: io.deps?.currentVersion,
     syncSkillFn: (targetDir) => {
-      runInstallSkillCommand(['--dir', targetDir], io);
+      runInstallSkillCommand(['--dir', targetDir], io, { silent: quiet });
     },
   });
 }
@@ -226,58 +251,39 @@ export async function runCliAsync(args: readonly string[], io: CliIo): Promise<n
   }
 }
 
-function runSyncDoctorFallback(io: CliIo): number {
-  const cfg = loadRuntimeConfig(io.env);
-  io.stdout(
-    JSON.stringify(
-      {
-        status: 'ok',
-        version: PACKAGE_VERSION,
-        default_instance: cfg.defaultInstanceId,
-        instance_count: cfg.instances.size,
-        toolset_profile: cfg.toolsetProfile,
-        allow_writes: cfg.allowWrites,
-        offline: cfg.offline,
-        docs_reachable: 'skipped_offline',
-      },
-      null,
-      2
-    )
-  );
-  return EXIT_OK;
-}
-
-function dispatchSyncCommand(cmd: string, args: readonly string[], io: CliIo): number {
-  const syncRes = handleStaticSyncCommand(cmd, args, io);
-  if (syncRes !== null) {
-    return syncRes;
-  }
-  if (cmd === 'doctor' || (cmd === 'serve' && args.includes('--check'))) {
-    return runSyncDoctorFallback(io);
-  }
-  io.stderr(`Unknown command: "${cmd}". Run --help for usage.`);
-  return EXIT_CONFIG;
-}
-
-export function runCli(args: readonly string[], io: CliIo): number {
-  try {
-    assertNoSecretFlags(args);
-    const cmd = args[0];
-    return cmd ? dispatchSyncCommand(cmd, args.slice(1), io) : handleBareInvocation(io);
-  } catch (error) {
-    return handleCliError(error, io);
-  }
+export function attachGracefulShutdown(
+  running: RunningMcpRuntime,
+  onDone: (code: number) => void = (code) => process.exit(code)
+): () => void {
+  let closing = false;
+  const shutdown = (): void => {
+    if (closing) {
+      return;
+    }
+    closing = true;
+    void running
+      .close()
+      .then(() => onDone(EXIT_OK))
+      .catch(() => onDone(EXIT_RUNTIME));
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  return () => {
+    process.off('SIGINT', shutdown);
+    process.off('SIGTERM', shutdown);
+  };
 }
 
 /* v8 ignore start */
-const isDirectMain =
-  process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];
-if (isDirectMain) {
+if (isInvokedDirectly(import.meta.url, process.argv[1])) {
   void runCliAsync(process.argv.slice(2), {
     stdout: (line) => console.log(line),
     stderr: (line) => console.error(line),
     isTTY: Boolean(process.stdin.isTTY),
     env: process.env,
+    onRuntimeStarted: (running) => {
+      attachGracefulShutdown(running);
+    },
   }).then((code) => {
     if (process.argv[2] !== 'serve' || process.argv.includes('--check') || code !== EXIT_OK) {
       process.exit(code);

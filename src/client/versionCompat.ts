@@ -47,6 +47,7 @@ export const UPDATE_FIELDS: Readonly<Record<MutableResourceKind, ReadonlySet<str
     'http2_support',
     'block_exploits',
     'advanced_config',
+    'enabled',
     'meta',
   ]),
   'dead-hosts': new Set([
@@ -57,6 +58,7 @@ export const UPDATE_FIELDS: Readonly<Record<MutableResourceKind, ReadonlySet<str
     'hsts_subdomains',
     'http2_support',
     'advanced_config',
+    'enabled',
     'meta',
   ]),
   streams: new Set([
@@ -66,10 +68,13 @@ export const UPDATE_FIELDS: Readonly<Record<MutableResourceKind, ReadonlySet<str
     'tcp_forwarding',
     'udp_forwarding',
     'certificate_id',
+    'enabled',
     'meta',
   ]),
   'access-lists': new Set(['name', 'satisfy_any', 'pass_auth', 'items', 'clients']),
 };
+
+const CREATE_FIELDS_EXCLUDE = new Set(['enabled']);
 
 function readNumOr(obj: Record<string, unknown>, key: string, fallback: number): number {
   const val = obj[key];
@@ -79,12 +84,12 @@ function readNumOr(obj: Record<string, unknown>, key: string, fallback: number):
 export function parseNpmVersionResponse(raw: unknown): NpmVersionTuple {
   const versionObj = raw && typeof raw === 'object' ? (raw as { version?: unknown }).version : null;
   if (!versionObj || typeof versionObj !== 'object') {
-    return { major: 2, minor: 17, revision: 0 };
+    return { major: 2, minor: 13, revision: 0 };
   }
   const v = versionObj as Record<string, unknown>;
   return {
     major: readNumOr(v, 'major', 2),
-    minor: readNumOr(v, 'minor', 17),
+    minor: readNumOr(v, 'minor', 13),
     revision: readNumOr(v, 'revision', 0),
   };
 }
@@ -203,21 +208,54 @@ function sanitizeAccessListEntries(payload: Record<string, unknown>): void {
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sanitizeMetaForWrite(meta: unknown): Record<string, unknown> {
+  if (!isPlainRecord(meta)) {
+    return {};
+  }
+  return Object.fromEntries(
+    Object.entries(meta).filter(([k]) => k !== 'nginx_online' && k !== 'nginx_err')
+  );
+}
+
+function pickAllowedFields(
+  merged: Record<string, unknown>,
+  allowed: ReadonlySet<string>
+): Record<string, unknown> {
+  const entries = Object.entries(merged)
+    .filter(([key, value]) => allowed.has(key) && value !== undefined)
+    .map(([key, value]): [string, unknown] => [
+      key,
+      key === 'meta' ? sanitizeMetaForWrite(value) : value,
+    ]);
+  return Object.fromEntries(entries);
+}
+
 export function mergeUpdatePayload(
   resource: MutableResourceKind,
   existing: Record<string, unknown>,
   updates: Record<string, unknown>
 ): Record<string, unknown> {
-  const allowed = UPDATE_FIELDS[resource];
-  const merged = { ...existing, ...updates };
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(merged)) {
-    if (allowed.has(key) && value !== undefined) {
-      out[key] = value;
-    }
-  }
+  const out = pickAllowedFields({ ...existing, ...updates }, UPDATE_FIELDS[resource]);
   if (resource === 'access-lists') {
     sanitizeAccessListEntries(out);
+  }
+  return out;
+}
+
+export function sanitizeCreatePayload(
+  resource: MutableResourceKind,
+  snapshot: Record<string, unknown>
+): Record<string, unknown> {
+  const merged = mergeUpdatePayload(resource, snapshot, {});
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(merged)) {
+    if (!CREATE_FIELDS_EXCLUDE.has(key)) {
+      out[key] = value;
+    }
   }
   return out;
 }

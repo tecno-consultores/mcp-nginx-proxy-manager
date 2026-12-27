@@ -2,11 +2,22 @@
 // Copyright (C) 2026 Tecno Consultores
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NpmClient, type NpmClientDeps } from '../client/npmClient.js';
 import { loadRuntimeConfig, type RuntimeConfig } from '../config/inventory.js';
-import { EXIT_CONFIG, EXIT_NETWORK, EXIT_OK } from '../security/errors.js';
+import { loadHttpServerConfigFromEnv } from '../runtime/bootstrap.js';
+import {
+  EXIT_CONFIG,
+  EXIT_NETWORK,
+  EXIT_OK,
+  NpmConfigError,
+  NpmSecurityError,
+} from '../security/errors.js';
+import { readSecureTextFile, writeAtomicFile0600 } from '../security/fileGuard.js';
+import { prepareHttpAuthConfig } from '../security/rbac.js';
+import { redactErrorMessage } from '../security/redactor.js';
 import {
   NPM_SITEMAP_URL,
   assertAllowedSitemapUrl,
@@ -14,7 +25,11 @@ import {
   type DnsLookupAllFn,
 } from '../security/ssrfGuard.js';
 import { exportComplianceSarif0600 } from '../services/sarifExport.js';
-import { evaluateAuditSnapshot, runNpmSecurityAudit } from '../services/securityAudit.js';
+import {
+  evaluateAuditSnapshot,
+  parseAuditSnapshotFromJson,
+  runNpmSecurityAudit,
+} from '../services/securityAudit.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from '../version.js';
 import { probeNpmUpdateCheck, type DoctorUpdateCheck } from './updateCheck.js';
 
@@ -47,9 +62,33 @@ export interface CliAsyncDeps {
   readonly nowMs?: () => number;
 }
 
+function parseEqualsFlag(args: readonly string[], flag: string): string | undefined {
+  const prefix = `${flag}=`;
+  const hit = args.find((a) => a.startsWith(prefix));
+  if (hit === undefined) {
+    return undefined;
+  }
+  const value = hit.slice(prefix.length);
+  if (value.length === 0) {
+    throw new NpmConfigError(`Missing value for "${flag}".`);
+  }
+  return value;
+}
+
 export function getFlagValue(args: readonly string[], flag: string): string | undefined {
+  const eqVal = parseEqualsFlag(args, flag);
+  if (eqVal !== undefined) {
+    return eqVal;
+  }
   const idx = args.indexOf(flag);
-  return idx >= 0 ? args[idx + 1] : undefined;
+  if (idx === -1) {
+    return undefined;
+  }
+  const next = args[idx + 1];
+  if (next === undefined || next.startsWith('-')) {
+    throw new NpmConfigError(`Missing value for "${flag}".`);
+  }
+  return next;
 }
 
 export function formatInventoryTemplate(): string {
@@ -75,9 +114,12 @@ export function runInitInventoryCommand(args: readonly string[], io: CliCommandI
     io.stdout(template.trimEnd());
     return EXIT_OK;
   }
-  fs.mkdirSync(path.dirname(outPath), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(outPath, template, { mode: 0o600 });
-  fs.chmodSync(outPath, 0o600);
+  if (fs.existsSync(outPath) && !args.includes('--force')) {
+    throw new NpmConfigError(
+      `Inventory file already exists at ${outPath}; pass --force to overwrite.`
+    );
+  }
+  writeAtomicFile0600(outPath, template);
   io.stdout(`Created 0600 fleet inventory template at ${outPath}`);
   return EXIT_OK;
 }
@@ -90,28 +132,34 @@ function loadBundledSkillMarkdown(): string {
   return fs.readFileSync(skillPath, 'utf8');
 }
 
-export function runInstallSkillCommand(args: readonly string[], io: CliCommandIo): number {
+export function runInstallSkillCommand(
+  args: readonly string[],
+  io: CliCommandIo,
+  opts: { readonly silent?: boolean } = {}
+): number {
   const targetDir = getFlagValue(args, '--dir');
   const content = loadBundledSkillMarkdown();
   if (targetDir === undefined) {
     io.stdout(content);
     return EXIT_OK;
   }
-  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  const dest = path.join(targetDir, 'SKILL.md');
-  fs.writeFileSync(dest, content, { mode: 0o644 });
-  io.stdout(`Installed NPM operator skill at ${dest}`);
+  const dest = path.join(path.resolve(targetDir), 'SKILL.md');
+  writeAtomicFile0600(dest, content);
+  if (opts.silent !== true) {
+    io.stdout(`Installed NPM operator skill at ${dest}`);
+  }
   return EXIT_OK;
 }
 
-export function runMcpConfigCommand(io: CliCommandIo): number {
+export function runMcpConfigCommand(io: CliCommandIo, homeDir: string = os.homedir()): number {
+  const inventoryPath = path.join(homeDir, '.config', 'mcp-nginx-proxy-manager', 'npm-fleet.yaml');
   const snippet = {
     mcpServers: {
       'nginx-proxy-manager': {
         command: 'npx',
         args: ['-y', PACKAGE_NAME, 'serve', '--stdio'],
         env: {
-          NPM_INVENTORY_FILE: '$HOME/.config/mcp-nginx-proxy-manager/npm-fleet.yaml',
+          NPM_INVENTORY_FILE: inventoryPath,
           NPM_TOOLSET_PROFILE: 'sre-ro',
           NPM_ALLOW_WRITES: 'false',
         },
@@ -119,18 +167,6 @@ export function runMcpConfigCommand(io: CliCommandIo): number {
     },
   };
   io.stdout(JSON.stringify(snippet, null, 2));
-  return EXIT_OK;
-}
-
-export function runUpgradeCommand(io: CliCommandIo): number {
-  io.stdout(
-    [
-      `${PACKAGE_NAME} v${PACKAGE_VERSION} — safe upgrade instructions:`,
-      `  npm:    npm install -g ${PACKAGE_NAME}@latest`,
-      `  pnpm:   pnpm add -g ${PACKAGE_NAME}@latest`,
-      `  npx:    npx -y ${PACKAGE_NAME}@latest doctor`,
-    ].join('\n')
-  );
   return EXIT_OK;
 }
 
@@ -182,7 +218,7 @@ export function runCompletionCommand(args: readonly string[], io: CliCommandIo):
   return EXIT_OK;
 }
 
-type DocsReachability = true | false | 'skipped_offline';
+type DocsReachability = true | false | 'skipped_offline' | 'skipped_not_live';
 
 async function probeDocsReachability(
   offline: boolean,
@@ -214,15 +250,15 @@ async function probeSingleInstance(
   inst: RuntimeConfig['instances'] extends ReadonlyMap<string, infer V> ? V : never,
   deps: CliAsyncDeps
 ): Promise<InstanceProbeResult> {
+  const client = new NpmClient(inst, deps.clientDeps);
   try {
-    await new NpmClient(inst, deps.clientDeps).getVersion();
+    await client.getVersion();
     return { id: inst.id, reachable: true };
   } catch (err) {
-    return {
-      id: inst.id,
-      reachable: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
+    const raw = err instanceof Error ? err.message : String(err);
+    return { id: inst.id, reachable: false, error: redactErrorMessage(raw) };
+  } finally {
+    await client.close();
   }
 }
 
@@ -231,6 +267,13 @@ async function probeInstancesLive(
   deps: CliAsyncDeps
 ): Promise<InstanceProbeResult[]> {
   return Promise.all([...cfg.instances.values()].map((inst) => probeSingleInstance(inst, deps)));
+}
+
+function validateConfiguredHttpAuthFiles(env: Readonly<Record<string, string | undefined>>): void {
+  const httpCfg = loadHttpServerConfigFromEnv(env);
+  if (httpCfg.auth) {
+    prepareHttpAuthConfig(httpCfg.auth);
+  }
 }
 
 function buildDoctorOutput(
@@ -293,6 +336,7 @@ export async function runDoctorCommand(
   deps: CliAsyncDeps = {}
 ): Promise<number> {
   const cfg = loadRuntimeConfig(io.env);
+  validateConfiguredHttpAuthFiles(io.env);
   const offline = cfg.offline || args.includes('--offline');
   if (args.includes('--live')) {
     return executeLiveDoctor(cfg, offline, io, deps);
@@ -300,7 +344,7 @@ export async function runDoctorCommand(
   const payload = buildDoctorOutput(cfg, {
     offline,
     live: false,
-    docsReachable: 'skipped_offline',
+    docsReachable: offline ? 'skipped_offline' : 'skipped_not_live',
     liveProbes: [],
     allReachable: true,
   });
@@ -308,19 +352,30 @@ export async function runDoctorCommand(
   return EXIT_OK;
 }
 
-function buildOfflineBaselineAudit(instanceId: string, nowMs: number) {
-  return evaluateAuditSnapshot({
-    instanceId,
-    version: { major: 2, minor: 17, revision: 1 },
-    proxyHosts: [],
-    redirectionHosts: [],
-    deadHosts: [],
-    streams: [],
-    certificates: [],
-    accessLists: [],
-    settings: [{ id: 'default-site', value: '404' }],
-    nowMs,
-  });
+function parseSnapshotFileJson(rawText: string): unknown {
+  try {
+    return JSON.parse(rawText) as unknown;
+  } catch {
+    throw new NpmSecurityError('Snapshot file is not valid JSON.', 'INVALID_SNAPSHOT');
+  }
+}
+
+interface SnapshotExportParams {
+  readonly outputDir: string;
+  readonly snapshotPath: string;
+  readonly args: readonly string[];
+  readonly io: CliCommandIo;
+  readonly deps: CliAsyncDeps;
+}
+
+function runSnapshotExport(params: SnapshotExportParams): number {
+  const rawJson = parseSnapshotFileJson(readSecureTextFile(params.snapshotPath));
+  const nowMs = params.deps.nowMs ? params.deps.nowMs() : Date.now();
+  const instanceId = getFlagValue(params.args, '--instance') ?? 'snapshot';
+  const snapshot = parseAuditSnapshotFromJson(rawJson, instanceId, nowMs);
+  const report = evaluateAuditSnapshot(snapshot);
+  params.io.stdout(JSON.stringify(exportComplianceSarif0600(params.outputDir, report), null, 2));
+  return EXIT_OK;
 }
 
 async function runLiveComplianceExport(
@@ -337,21 +392,14 @@ async function runLiveComplianceExport(
     return EXIT_CONFIG;
   }
   const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
-  const report = await runNpmSecurityAudit(new NpmClient(inst, deps.clientDeps), nowMs);
-  io.stdout(JSON.stringify(exportComplianceSarif0600(outputDir, report), null, 2));
-  return EXIT_OK;
-}
-
-function runOfflineBaselineExport(
-  outputDir: string,
-  args: readonly string[],
-  io: CliCommandIo,
-  deps: CliAsyncDeps
-): number {
-  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
-  const report = buildOfflineBaselineAudit(getFlagValue(args, '--instance') ?? 'baseline', nowMs);
-  io.stdout(JSON.stringify(exportComplianceSarif0600(outputDir, report), null, 2));
-  return EXIT_OK;
+  const client = new NpmClient(inst, deps.clientDeps);
+  try {
+    const report = await runNpmSecurityAudit(client, nowMs);
+    io.stdout(JSON.stringify(exportComplianceSarif0600(outputDir, report), null, 2));
+    return EXIT_OK;
+  } finally {
+    await client.close();
+  }
 }
 
 export async function runExportComplianceCommand(
@@ -364,8 +412,9 @@ export async function runExportComplianceCommand(
     io.stderr('Missing required "--output-dir <path>" argument.');
     return EXIT_CONFIG;
   }
-  if (args.includes('--offline-baseline')) {
-    return runOfflineBaselineExport(outputDir, args, io, deps);
+  const snapshotPath = getFlagValue(args, '--from-snapshot');
+  if (snapshotPath !== undefined) {
+    return runSnapshotExport({ outputDir, snapshotPath, args, io, deps });
   }
   return runLiveComplianceExport(outputDir, args, io, deps);
 }

@@ -9,6 +9,8 @@ const ALLOWED_SCHEMES = new Set(['http', 'https']);
 const ALLOWED_REDIRECT_CODES = new Set([300, 301, 302, 303, 307, 308]);
 const ALLOWED_PATH_CHAR_RE = /^[A-Za-z0-9/._~%-]+$/;
 const LABEL_CHARS_RE = /^[a-z0-9-]+$/i;
+const DIGITS_ONLY_RE = /^\d+$/;
+const POSITIVE_INT_STR_RE = /^[1-9]\d*$/;
 
 export function hasControlCharacters(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -25,6 +27,23 @@ export function validatePositiveId(value: number, field = 'id'): number {
     throw new NpmValidationError(`${field} must be a positive integer`);
   }
   return value;
+}
+
+export function validateStrictUserId(value: number | string): string {
+  if (typeof value === 'number') {
+    return String(validatePositiveId(value, 'user_id'));
+  }
+  if (hasControlCharacters(value)) {
+    throw new NpmValidationError('user_id must not contain control characters');
+  }
+  const trimmed = value.trim();
+  if (trimmed.toLowerCase() === 'me') {
+    return 'me';
+  }
+  if (POSITIVE_INT_STR_RE.test(trimmed)) {
+    return String(validatePositiveId(Number(trimmed), 'user_id'));
+  }
+  throw new NpmValidationError('user_id must be a positive integer or "me"');
 }
 
 export function validatePort(value: number, field = 'port'): number {
@@ -56,10 +75,10 @@ export function validateSettingId(value: string): string {
 }
 
 function isValidEmailDomain(domain: string | undefined): boolean {
-  if (!domain) {
+  if (!domain || !domain.includes('.') || domain.includes('..')) {
     return false;
   }
-  return domain.includes('.') && !domain.startsWith('.') && !domain.endsWith('.');
+  return !domain.startsWith('.') && !domain.endsWith('.');
 }
 
 function isValidEmailParts(value: string): boolean {
@@ -110,13 +129,18 @@ function assertValidHostLength(host: string): void {
   }
 }
 
+function isAllNumericDotted(labels: readonly string[]): boolean {
+  return labels.length > 1 && labels.every((label) => DIGITS_ONLY_RE.test(label));
+}
+
 export function validateHostname(value: string, allowWildcard = false): string {
   assertValidHostLength(value);
   assertNoUrlSyntax(value);
   const trimmed = value.endsWith('.') ? value.slice(0, -1) : value;
   const host = stripWildcardPrefix(trimmed, allowWildcard);
   assertValidHostLength(host);
-  if (host.split('.').some((label) => !isValidDnsLabel(label))) {
+  const labels = host.split('.');
+  if (isAllNumericDotted(labels) || labels.some((label) => !isValidDnsLabel(label))) {
     throw new NpmValidationError(`hostname "${value}" contains an invalid DNS label`);
   }
   return value;
@@ -131,6 +155,22 @@ export function validateHostOrIp(value: string, field = 'host'): string {
   } catch (error) {
     throw new NpmValidationError(`${field} is invalid: ${(error as Error).message}`);
   }
+}
+
+export function validateForwardDomainName(value: string): string {
+  if (hasControlCharacters(value)) {
+    throw new NpmValidationError('forward_domain_name is invalid');
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 253) {
+    throw new NpmValidationError('forward_domain_name is invalid');
+  }
+  if (/\s|[;{}[\]\\]/.test(trimmed)) {
+    throw new NpmValidationError('forward_domain_name contains forbidden characters');
+  }
+  const hostPart = trimmed.split('/', 1)[0]!.split(':', 1)[0]!;
+  validateHostOrIp(hostPart, 'forward_domain_name');
+  return trimmed;
 }
 
 export function validateDomainNames(domains: readonly string[]): string[] {
@@ -151,9 +191,21 @@ export function validateDomainNames(domains: readonly string[]): string[] {
   return result;
 }
 
+function decodeLocationForCheck(locationPath: string): string {
+  try {
+    return decodeURIComponent(locationPath);
+  } catch {
+    throw new NpmValidationError('location path contains malformed percent-encoding');
+  }
+}
+
 export function validateLocationPath(locationPath: string): string {
   if (!locationPath.startsWith('/') || !ALLOWED_PATH_CHAR_RE.test(locationPath)) {
     throw new NpmValidationError('location path must be a literal URL path starting with "/"');
+  }
+  const decoded = decodeLocationForCheck(locationPath);
+  if (hasControlCharacters(decoded) || decoded.split('/').some((s) => s === '.' || s === '..')) {
+    throw new NpmValidationError('location path must not contain traversal or control characters');
   }
   return locationPath;
 }

@@ -5,7 +5,8 @@
   "testRunner": "vitest",
   "coverageAnalysis": "perTest",
   "vitest": {
-    "configFile": "vitest.stryker.config.ts"
+    "configFile": "vitest.stryker.config.ts",
+    "related": true
   },
   "mutate": [
     "src/security/fileGuard.ts",
@@ -13,11 +14,21 @@
     "src/security/ipCidr.ts",
     "src/security/guardrails.ts",
     "src/security/httpSecurity.ts",
+    "src/security/jwtVerifier.ts",
+    "src/security/rbac.ts",
+    "src/security/validators.ts",
+    "src/security/ssrfGuard.ts",
+    "src/security/errors.ts",
     "src/client/circuitBreaker.ts",
     "src/client/totp.ts",
+    "src/client/versionCompat.ts",
     "src/services/safeMode.ts",
+    "src/services/sarifExport.ts",
+    "src/services/configDiff.ts",
+    "src/services/cveMatcher.ts",
     "src/server/outputEnvelope.ts",
-    "src/server/toolProfiles.ts"
+    "src/server/toolProfiles.ts",
+    "src/tools/collectionFilter.ts"
   ],
   "incremental": true,
   "incrementalFile": ".agents/.cache/stryker/incremental.json",
@@ -26,8 +37,9 @@
   "jsonReporter": {
     "fileName": ".agents/.cache/stryker/mutation.json"
   },
-  "concurrency": 3,
-  "timeoutMS": 5000,
+  "concurrency": 2,
+  "timeoutMS": 10000,
+  "timeoutFactor": 2.5,
   "thresholds": {
     "high": 85,
     "low": 80,

@@ -12,6 +12,20 @@ export interface FakeNpmOptions {
   readonly failNextRequests?: number;
 }
 
+const FAKE_CERT_ZIP_BYTES = new Uint8Array([
+  0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x63, 0x65,
+  0x72, 0x74, 0x2e, 0x70, 0x65, 0x6d, 0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+  0x01, 0x00, 0x36, 0x00, 0x00, 0x00, 0x26, 0x00, 0x00, 0x00, 0x00, 0x00,
+]);
+
+const DISABLE_SUPPORTED_RESOURCES = new Set([
+  'proxy-hosts',
+  'redirection-hosts',
+  'dead-hosts',
+  'streams',
+]);
+
 export class FakeNpmServer {
   loginCalls = 0;
   twoFactorCalls = 0;
@@ -134,6 +148,32 @@ export class FakeNpmServer {
     this.settings.set('default-site', { id: 'default-site', name: 'Default Site', value: '404' });
   }
 
+  private formatAccessList(
+    raw: Record<string, unknown>,
+    expandParam: string | null
+  ): Record<string, unknown> {
+    const expands = new Set(
+      (expandParam ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+    const items = Array.isArray(raw.items) ? raw.items : [];
+    const clients = Array.isArray(raw.clients) ? raw.clients : [];
+    const out: Record<string, unknown> = {
+      ...raw,
+      item_count: items.length,
+      client_count: clients.length,
+    };
+    if (!expands.has('items')) {
+      delete out.items;
+    }
+    if (!expands.has('clients')) {
+      delete out.clients;
+    }
+    return out;
+  }
+
   createFetch(): typeof fetch {
     return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       this.requestCount += 1;
@@ -236,6 +276,7 @@ export class FakeNpmServer {
           openapi: '3.0.0',
           paths: {
             '/nginx/proxy-hosts': {
+              parameters: [{ name: 'expand', in: 'query' }],
               get: { summary: 'List all proxy hosts', tags: ['proxy-hosts'] },
             },
           },
@@ -302,10 +343,13 @@ export class FakeNpmServer {
       const cert = this.certificates.get(id);
       if (!cert) return this.jsonResponse({ error: { message: 'Not found' } }, 404);
       if (certAction[2] === 'download') {
-        return this.jsonResponse(
-          { certificate_key: 'SECRET-KEY', certificate: 'PUBLIC-CERT' },
-          200
-        );
+        return new Response(FAKE_CERT_ZIP_BYTES, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/zip',
+            'Content-Disposition': `attachment; filename="npm-cert-${id}.zip"`,
+          },
+        });
       }
       return this.jsonResponse({ ...cert, expires_on: '2027-03-30T00:00:00.000Z' }, 200);
     }
@@ -355,14 +399,26 @@ export class FakeNpmServer {
       'access-lists': this.accessLists,
     };
 
+    const expandParam = url.searchParams.get('expand');
     for (const [resName, store] of Object.entries(stores)) {
       if (p === `/api/nginx/${resName}`) {
-        if (method === 'GET') return this.jsonResponse([...store.values()], 200);
+        if (method === 'GET') {
+          const vals = [...store.values()].map((item) =>
+            resName === 'access-lists' ? this.formatAccessList(item, expandParam) : item
+          );
+          return this.jsonResponse(vals, 200);
+        }
         if (method === 'POST') {
           const body = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as Record<
             string,
             unknown
           >;
+          if ('created_on' in body || 'id' in body || 'owner_user_id' in body) {
+            return this.jsonResponse(
+              { error: { message: 'additionalProperties not allowed on POST' } },
+              400
+            );
+          }
           const id = (this.nextId += 1);
           const created = { id, enabled: true, ...body };
           store.set(id, created);
@@ -378,6 +434,9 @@ export class FakeNpmServer {
         method === 'POST' &&
         (tailParts[1] === 'enable' || tailParts[1] === 'disable')
       ) {
+        if (!DISABLE_SUPPORTED_RESOURCES.has(resName)) {
+          return this.jsonResponse({ error: { message: 'Not found' } }, 404);
+        }
         const existing = store.get(id);
         if (!existing) return this.jsonResponse({ error: { message: 'Not found' } }, 404);
         existing.enabled = tailParts[1] === 'enable';
@@ -386,16 +445,20 @@ export class FakeNpmServer {
       if (tailParts.length === 1) {
         if (method === 'GET') {
           const item = store.get(id);
-          return item
-            ? this.jsonResponse(item, 200)
-            : this.jsonResponse({ error: { message: 'Not found' } }, 404);
+          if (!item) {
+            return this.jsonResponse({ error: { message: 'Not found' } }, 404);
+          }
+          return this.jsonResponse(
+            resName === 'access-lists' ? this.formatAccessList(item, expandParam) : item,
+            200
+          );
         }
         if (method === 'PUT') {
           const body = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as Record<
             string,
             unknown
           >;
-          if ('created_on' in body || 'id' in body) {
+          if ('created_on' in body || 'id' in body || 'owner_user_id' in body) {
             return this.jsonResponse(
               { error: { message: 'additionalProperties not allowed' } },
               400

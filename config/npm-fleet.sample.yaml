@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Tecno Consultores
+# Copy to config/npm-fleet.yaml and run: chmod 0600 config/npm-fleet.yaml
+# Store ONLY environment variable names (*_env), never cleartext secrets.
+
+default_instance: homelab
+instances:
+  homelab:
+    url: http://127.0.0.1:81
+    email: mcp-agent@example.com
+    password_env: NPM_HOMELAB_PASSWORD
+    timeout_ms: 15000
+    allow_writes: false
+    protected_domains:
+      - npm.homelab.local
+    # Optional read-only log_dir fallback for NPM < 2.17:
+    # log_dir: /data/logs
+
+  prod:
+    url: https://npm.prod.example.com
+    email: mcp-prod@example.com
+    password_env: NPM_PROD_PASSWORD
+    # Optional 2FA / Cloudflare Access / custom CA / SHA-256 TOFU pinning:
+    # totp_secret_env: NPM_PROD_TOTP_SECRET
+    # cf_access_client_id_env: CF_ACCESS_CLIENT_ID
+    # cf_access_client_secret_env: CF_ACCESS_CLIENT_SECRET
+    # tls_ca_file: /etc/ssl/certs/corp-ca.pem
+    # tls_fingerprint_sha256: <64-hex-sha256-fingerprint>
+    timeout_ms: 15000
+    allow_writes: false
+    protected_domains:
+      - npm.prod.example.com
+      - '*.critical.example.com'

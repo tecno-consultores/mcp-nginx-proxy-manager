@@ -3,15 +3,14 @@
 
 # Living Roadmap — `@sinfallas/mcp-nginx-proxy-manager`
 
-## Wave 1 (`v0.1.0`) — Foundation, Security Core & Adaptive Client *(Certified)*
-- [x] QA-11X Enterprise bootstrap, FINOS CALM model, NPM `v2.17.1` OpenAPI snapshot, `SPEC-V010-FOUNDATION` (`REQ-001..REQ-010`).
-- [x] Core implementation: config/inventory, `fileGuard`, `validators`, `redactor`, `ssrfGuard`, `circuitBreaker`, `npmClient` (JWT/2FA/CF Access/CA-TOFU/version-compat/PUT-merger), `nginxLogReader`, CLI TTY anti-hang, and `FakeNpmServer` (`>= 95%` per-file coverage).
+| Wave / Release | Scope & Specifications | Key Deliverables | Status |
+| :--- | :--- | :--- | :---: |
+| **Wave 1 (`v0.1.0`)** | `SPEC-V010` (`REQ-001..REQ-010`) | QA-11X Enterprise bootstrap, FINOS CALM, OpenAPI `v2.17.1` snapshot, config/inventory, `fileGuard`, `validators`, `redactor`, `ssrfGuard`, `circuitBreaker`, adaptive `npmClient`, `nginxLogReader`, CLI TTY anti-hang | Certified |
+| **Wave 2 (`v0.2.0`)** | `SPEC-V020` (`REQ-011..REQ-019`) | `S1`–`S8` guardrails, Hybrid Safe Mode HMAC planner + rollback, 39 curated tools across 4 profiles, official `nginxproxymanager.com` + `/api/schema` docs grounding, 20-check audit, Ed25519 drift diff, NVD CVE matcher, SARIF 2.1.0, Resources & Prompts | Certified |
+| **Wave 3 (`v1.0.0` GA)** | `SPEC-V030` (`REQ-020..REQ-026`) | Hardened Stateless Streamable HTTP (`POST /mcp`, Bearer/RBAC/JWT, OSHP, `/healthz`, `/metrics`, NDJSON `0600`), 9-subcommand CLI, live `jc21/nginx-proxy-manager` Docker integration, Stryker `MSI >= 80%`, Trivy `0` HIGH/CRITICAL | Certified |
+| **Wave 4 (`v1.1.0`)** | `SPEC-V110` (`REQ-027..REQ-029`) | SSRF-guarded `registry.npmjs.org` update check in `doctor --live`, assisted CLI `upgrade` with anti-symlink `~/.npm/_npx` cache pruning & `SKILL.md` sync | Certified |
+| **Wave 5 (`v1.2.0`)** | `SPEC-V120` (`REQ-030..REQ-041`) | Real pre-HTTP-byte `undici` TLS TOFU + full IPv6/pinned-DNS SSRF hardening, `NPM_OUTPUT_DIR` strict confinement + TOCTOU-free `0600` guard, complete `S1`/fail-closed `S7`, least-privilege `viewer` static Bearer + `npm:audit` scope, shared HTTP runtime state + lazy TTL cert metrics, real MCP `elicitInput` + `snapshotSha256` drift check, 21-check audit (`NPM-SEC-021`) + real NVD v2.0 CVSS/CPE + binary ZIP cert export + async streaming `nginxLogReader`, `tests/integration/realWorld.test.ts` + BATS/ShellCheck + `qa-docker-smoke` + 20-module Stryker (`MSI >= 80%`) | Certified |
 
-## Wave 2 (`v0.2.0`) — Guardrails `S1`–`S8`, Hybrid Safe Mode, Tool Catalog, Docs Grounding & SecOps *(Certified)*
-- [x] `SPEC-V020` (`S1`–`S8` guardrail pipeline, Hybrid Safe Mode HMAC planner + rollback, 4 toolset profiles, 39 curated tools with `outputSchema` & MCP annotations).
-- [x] Official docs grounding (`https://nginxproxymanager.com/` + `/api/schema`: `npm_search_docs`, `npm_get_doc_topic`, `sop_npm_docs_grounding`).
-- [x] SecOps & SRE suite (`npm_audit_security`, `npm_diff_config` SHA-256/Ed25519, `npm_check_cves` offline + NVD v2.0, `npm_export_compliance_sarif`, `npm_verify_tls_deployment`, MCP Resources & Prompts).
-
-## Wave 3 (`v1.0.0` GA) — Hardened Streamable HTTP, Full 9-Subcommand CLI, Live Docker Integration & Release *(Certified)*
-- [x] `SPEC-V030` (Stateless Streamable HTTP `POST /mcp`, Bearer/RBAC/JWT, OWASP OSHP, `/healthz`, Prometheus `/metrics`, NDJSON `0600` audit log, 9-subcommand CLI).
-- [x] Live Docker `jc21/nginx-proxy-manager` `v2.17.1` integration verification + Stryker `MSI >= 80%` + Trivy `0` HIGH/CRITICAL + `publicar-mcp.sh --dry-run` parity + `docs-11x/propuestas/` handoff proposal.
+## Planned Next Increments
+- [ ] Optional remote JWKS / OIDC dynamic key rotation behind SSRF-pinned HTTPS allowlists (`v1.3.0`).
+- [ ] Optional multi-instance concurrent health/audit batch orchestrator with per-instance latency budgets (`v1.3.0`).

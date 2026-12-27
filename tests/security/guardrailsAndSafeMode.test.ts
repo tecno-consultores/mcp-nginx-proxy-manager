@@ -4,30 +4,43 @@
 import { describe, expect, it } from 'vitest';
 import { NpmClient } from '../../src/client/npmClient.js';
 import { loadRuntimeConfig, type RuntimeConfig } from '../../src/config/inventory.js';
+import { NpmSecurityError, NpmValidationError } from '../../src/security/errors.js';
 import {
   GuardrailRefusalError,
   assertAccountMutationAllowed,
   assertAdvancedConfigAllowed,
+  assertAuditScopeAllowed,
   assertCertExportAllowed,
+  assertIncomingProtectedDomainsClear,
   assertNotSelfAccount,
   assertNotTokenOracle,
   assertProtectedDependentsClear,
   assertProtectedDomainsClear,
+  assertStreamTargetClear,
   assertWriteGates,
   matchedProtectedDomains,
 } from '../../src/security/guardrails.js';
-import { NpmSecurityError } from '../../src/security/errors.js';
-import { HybridSafeModePlanner, executeWithRollback } from '../../src/services/safeMode.js';
+import {
+  HybridSafeModePlanner,
+  computeSnapshotSha256,
+  executeWithRollback,
+} from '../../src/services/safeMode.js';
 import { FakeNpmServer } from '../fakeNpmServer.js';
 
-function makeRuntime(overrides: Record<string, string> = {}): RuntimeConfig {
-  return loadRuntimeConfig({
-    NPM_URL: 'http://npm.protected.local:81',
-    NPM_EMAIL: 'agent@example.com',
-    NPM_PASSWORD: 'correct-secret',
-    NPM_PROTECTED_DOMAINS: '*.corp.net',
-    ...overrides,
-  });
+function makeRuntime(
+  overrides: Record<string, string> = {},
+  warnFn?: (msg: string) => void
+): RuntimeConfig {
+  return loadRuntimeConfig(
+    {
+      NPM_URL: 'http://npm.protected.local:81',
+      NPM_EMAIL: 'agent@example.com',
+      NPM_PASSWORD: 'correct-secret',
+      NPM_PROTECTED_DOMAINS: '*.corp.net',
+      ...overrides,
+    },
+    warnFn
+  );
 }
 
 function expectRefusal(fn: () => unknown, control: string): void {
@@ -57,7 +70,7 @@ async function expectRefusalAsync(promise: Promise<unknown>, control: string): P
   }
 }
 
-describe('REQ-011: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
+describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
   it('REQ-011 matches protected domains with bidirectional wildcards while excluding apex', () => {
     expect(matchedProtectedDomains([' APP.CORP.NET. '], ['*.corp.net'])).toEqual(['*.corp.net']);
     expect(matchedProtectedDomains(['*.protected.local'], ['npm.protected.local'])).toEqual([
@@ -74,7 +87,7 @@ describe('REQ-011: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
     ).toEqual(['npm.protected.local']);
   });
 
-  it('REQ-011 enforces D13 /tokens oracle exclusion, write gates, S6, S8, and advanced_config latch', () => {
+  it('REQ-011 & REQ-033 enforces D13 /tokens oracle, write gates, npm:audit scope, S6, S8, and advanced_config latch', () => {
     expectRefusal(() => assertNotTokenOracle('/tokens'), 'D13');
     expectRefusal(() => assertNotTokenOracle(' /TOKENS/2fa '), 'D13');
     expect(() => assertNotTokenOracle('/nginx/proxy-hosts')).not.toThrow();
@@ -96,6 +109,11 @@ describe('REQ-011: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
     expect(() =>
       assertWriteGates({ runtime: rwRuntime, instance: rwInst, principalHasMutate: true })
     ).not.toThrow();
+
+    // REQ-033: npm:audit scope gate
+    expectRefusal(() => assertAuditScopeAllowed(false), 'RBAC_AUDIT_DENIED');
+    expect(() => assertAuditScopeAllowed(true)).not.toThrow();
+    expect(() => assertAuditScopeAllowed()).not.toThrow();
 
     // advanced_config latch on host & nested locations
     expectRefusal(
@@ -123,30 +141,60 @@ describe('REQ-011: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
     ).not.toThrow();
   });
 
-  it('REQ-011 enforces non-overridable S7 self-account lock and S1 live-state + reverse dependency scan', async () => {
+  it('REQ-011 & REQ-032 enforces non-overridable S7 (including missing email) and complete S1 on create/update/streams/deps', async () => {
     const fake = new FakeNpmServer();
     const runtime = makeRuntime({ NPM_ALLOW_WRITES: 'true' });
-    const client = new NpmClient(runtime.instances.get('default')!, {
+    const inst = runtime.instances.get('default')!;
+    const client = new NpmClient(inst, {
       fetchFn: fake.createFetch(),
     });
 
-    // S7: 'me' refused without round-trip; user 1 matches email; user 2 passes
+    // S7: 'me' refused without round-trip; user 1 matches email; user 2 passes; missing email fails closed; traversal rejected
     const callsBefore = fake.requestCount;
     await expectRefusalAsync(assertNotSelfAccount(client, 'me'), 'S7');
     expect(fake.requestCount).toBe(callsBefore);
     await expectRefusalAsync(assertNotSelfAccount(client, 1), 'S7');
     await expect(assertNotSelfAccount(client, 2)).resolves.toBeUndefined();
+    fake.users.set(3, { id: 3, name: 'No Email User' });
+    await expectRefusalAsync(assertNotSelfAccount(client, 3), 'S7');
+    await expect(assertNotSelfAccount(client, '../tokens')).rejects.toThrow(NpmValidationError);
 
-    // S1 live-state check blocks protected proxy host #2, allows non-protected #1
+    // S1 incoming domain & stream target guards (create/update protection)
+    expectRefusal(
+      () => assertIncomingProtectedDomainsClear(runtime, inst, ['npm.protected.local'], 'create'),
+      'S1'
+    );
+    expectRefusal(
+      () => assertIncomingProtectedDomainsClear(runtime, inst, ['api.corp.net'], 'update'),
+      'S1'
+    );
+    expect(() =>
+      assertIncomingProtectedDomainsClear(runtime, inst, ['safe.example.com'], 'create')
+    ).not.toThrow();
+    expectRefusal(
+      () => assertStreamTargetClear(runtime, inst, 'npm.protected.local', 'stream'),
+      'S1'
+    );
+    expect(() => assertStreamTargetClear(runtime, inst, '10.0.0.20', 'stream')).not.toThrow();
+
+    // S1 live-state check blocks protected proxy host #2 and stream targeting protected host, allows #1
     await expectRefusalAsync(assertProtectedDomainsClear(client, runtime, 'proxy-hosts', 2), 'S1');
     const host1 = await assertProtectedDomainsClear(client, runtime, 'proxy-hosts', 1);
     expect(host1.id).toBe(1);
 
+    fake.streams.set(5, {
+      id: 5,
+      incoming_port: 8443,
+      forwarding_host: 'npm.protected.local',
+      forwarding_port: 81,
+    });
+    await expectRefusalAsync(assertProtectedDomainsClear(client, runtime, 'streams', 5), 'S1');
+    fake.streams.delete(5);
+    await expect(assertProtectedDomainsClear(client, runtime, 'streams', 1)).resolves.toBeDefined();
+
     // S1 fail-closed on malformed proxy host lacking domain_names
     fake.proxyHosts.set(9, { id: 9 });
     await expectRefusalAsync(assertProtectedDomainsClear(client, runtime, 'proxy-hosts', 9), 'S1');
-    // Streams may legitimately omit domain_names
-    await expect(assertProtectedDomainsClear(client, runtime, 'streams', 1)).resolves.toBeDefined();
 
     // S1 reverse dependency scan blocks deleting cert #2 and access list #1 used by protected host #2
     await expectRefusalAsync(
@@ -162,7 +210,7 @@ describe('REQ-011: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
       assertProtectedDependentsClear(client, runtime, 'certificates', 1)
     ).resolves.toBeUndefined();
 
-    // Redirection & dead host reverse dep scans
+    // Redirection, dead host & stream reverse dep scans
     fake.redirectionHosts.set(99, {
       id: 99,
       domain_names: ['npm.protected.local'],
@@ -179,21 +227,49 @@ describe('REQ-011: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
       'S1'
     );
     fake.deadHosts.delete(99);
+    fake.streams.set(99, { id: 99, forwarding_host: 'npm.protected.local', certificate_id: 97 });
+    await expectRefusalAsync(
+      assertProtectedDependentsClear(client, runtime, 'certificates', 97),
+      'S1'
+    );
+    fake.streams.delete(99);
 
-    // Explicit NPM_ALLOW_SELF_MUTATION=true overrides S1
-    const selfMutRuntime = makeRuntime({ NPM_ALLOW_SELF_MUTATION: 'true' });
+    // Explicit NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE=true overrides S1 without deprecation warning
+    const warnings1: string[] = [];
+    const overrideRuntime = makeRuntime({ NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE: 'true' }, (m) =>
+      warnings1.push(m)
+    );
+    expect(warnings1).toEqual([]);
     await expect(
-      assertProtectedDomainsClear(client, selfMutRuntime, 'proxy-hosts', 2)
+      assertProtectedDomainsClear(client, overrideRuntime, 'proxy-hosts', 2)
     ).resolves.toBeDefined();
     await expect(
-      assertProtectedDependentsClear(client, selfMutRuntime, 'certificates', 2)
+      assertProtectedDependentsClear(client, overrideRuntime, 'certificates', 2)
     ).resolves.toBeUndefined();
+    expect(() =>
+      assertIncomingProtectedDomainsClear(overrideRuntime, inst, ['npm.protected.local'], 'create')
+    ).not.toThrow();
+    expect(() =>
+      assertStreamTargetClear(overrideRuntime, inst, 'npm.protected.local', 'stream')
+    ).not.toThrow();
+
+    // Deprecated alias NPM_ALLOW_SELF_MUTATION=true emits stderr warning and overrides S1
+    const warnings2: string[] = [];
+    const legacyRuntime = makeRuntime({ NPM_ALLOW_SELF_MUTATION: 'true' }, (m) =>
+      warnings2.push(m)
+    );
+    expect(warnings2.join('\n')).toContain('NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE');
+    expect(legacyRuntime.allowProtectedDomainOverride).toBe(true);
   });
 });
 
-describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
-  it('REQ-012 verifies HMAC signature, TTL <= 300s, single-use nonce anti-replay, and adaptive approvals', () => {
-    const clock = 1_000_000;
+describe('REQ-012, REQ-034 & REQ-035: Hybrid Safe Mode HMAC Planner, Drift Check, TTL Eviction & Rollback', () => {
+  it('REQ-012, REQ-034 & REQ-035 enforces >=32-char signingSecret, HMAC, TTL eviction, snapshot drift, and anti-replay', () => {
+    expect(() => new HybridSafeModePlanner({ signingSecret: 'too-short' })).toThrow(
+      NpmSecurityError
+    );
+
+    let clock = 1_000_000;
     const planner = new HybridSafeModePlanner({
       signingSecret: 'unit-test-hmac-secret-32-bytes-long',
       now: () => clock,
@@ -203,7 +279,7 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
       action: 'delete',
       resourcePath: '/nginx/proxy-hosts',
       targetId: 1,
-      previewSnapshot: { id: 1 },
+      previewSnapshot: { id: 1, domain_names: ['a.example.com'] },
       ttlSeconds: 600, // clamped to 300
     });
     const planDefaultTtl = planner.createPlan({
@@ -211,13 +287,14 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
       action: 'delete',
       resourcePath: '/nginx/proxy-hosts',
       targetId: 2,
-      previewSnapshot: { id: 2 },
+      previewSnapshot: { id: 2, domain_names: ['b.example.com'] },
     });
     expect(plan.expiresAtMs - plan.createdAtMs).toBe(300_000);
     expect(planDefaultTtl.expiresAtMs - planDefaultTtl.createdAtMs).toBe(300_000);
     expect(plan.snapshotSha256).not.toBe(planDefaultTtl.snapshotSha256);
     expect(plan.approvalCode).toMatch(/^[0-9A-F]{8}$/);
     expect(planner.getPlan(plan.planId)?.planId).toBe(plan.planId);
+    expect(planner.getActivePlanCount()).toBe(2);
 
     // Tampered signature or field rejected with INVALID_PLAN_SIGNATURE
     try {
@@ -229,6 +306,18 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
     } catch (err) {
       expect((err as NpmSecurityError).code).toBe('INVALID_PLAN_SIGNATURE');
       expect((err as NpmSecurityError).message).toContain('HMAC');
+    }
+
+    // REQ-035: Live snapshot drift between plan and apply rejected with PLAN_SNAPSHOT_DRIFT
+    try {
+      planner.verifyAndConsume(plan, {
+        approvalMode: 'code-only',
+        approvalCode: plan.approvalCode,
+        liveSnapshotSha256: computeSnapshotSha256({ id: 1, domain_names: ['drifted.example.com'] }),
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect((err as NpmSecurityError).code).toBe('PLAN_SNAPSHOT_DRIFT');
     }
 
     // Wrong approval code / missing elicitation / auto missing both rejected with APPROVAL_REQUIRED
@@ -249,7 +338,7 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
       NpmSecurityError
     );
 
-    // Expired plan rejected with PLAN_EXPIRED (exact boundary expiresAtMs still valid!)
+    // Expired plan rejected with PLAN_EXPIRED
     try {
       planner.verifyAndConsume(plan, {
         approvalMode: 'code-only',
@@ -262,12 +351,14 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
       expect((err as NpmSecurityError).message).toContain('expired');
     }
 
-    // Valid consume at exact expiry boundary with whitespace-padded code succeeds once; replay throws PLAN_REPLAY
+    // Valid consume with matching liveSnapshotSha256 at exact expiry boundary succeeds once; replay throws PLAN_REPLAY
     planner.verifyAndConsume(plan, {
       approvalMode: 'auto',
       approvalCode: ` ${plan.approvalCode} `,
+      liveSnapshotSha256: computeSnapshotSha256({ domain_names: ['a.example.com'], id: 1 }),
       nowMs: plan.expiresAtMs,
     });
+    expect(planner.getConsumedNonceCount()).toBe(1);
     try {
       planner.verifyAndConsume(plan, { approvalMode: 'auto', approvalCode: plan.approvalCode });
       expect.unreachable();
@@ -275,6 +366,12 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
       expect((err as NpmSecurityError).code).toBe('PLAN_REPLAY');
       expect((err as NpmSecurityError).message).toContain('consumed');
     }
+
+    // REQ-034: TTL eviction prunes both expired plans and consumed nonces
+    clock += 400_000;
+    planner.pruneExpired(clock);
+    expect(planner.getActivePlanCount()).toBe(0);
+    expect(planner.getConsumedNonceCount()).toBe(0);
   });
 
   it('REQ-012 executes logical rollback on apply failure, verify failure, and handles rollback error', async () => {
@@ -318,7 +415,6 @@ describe('REQ-012: Hybrid Safe Mode HMAC Planner & Logical Rollback', () => {
     expect(applyFailAndRbFail.rollbackError).toContain('rollback also failed');
     expect(applyFailAndRbFail.failureReason).toContain('upstream 500');
 
-    // Non-Error throws & default verify omitted
     const okNoVerify = await executeWithRollback({
       takeSnapshot: async () => ({ id: 1 }),
       apply: async () => ({ ok: true }),

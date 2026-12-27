@@ -4,6 +4,7 @@
 import type { NpmClient } from '../client/npmClient.js';
 import type { NpmInstanceConfig, RuntimeConfig } from '../config/inventory.js';
 import { NpmSecurityError } from './errors.js';
+import { validateStrictUserId } from './validators.js';
 
 export type HostFamily = 'proxy-hosts' | 'redirection-hosts' | 'dead-hosts' | 'streams';
 export type DependencyKind = 'certificates' | 'access-lists';
@@ -23,6 +24,10 @@ const DOMAIN_BEARING_FAMILIES = new Set<HostFamily>([
 const DEPENDENCY_FIELD_MAP: Readonly<Record<DependencyKind, string>> = {
   certificates: 'certificate_id',
   'access-lists': 'access_list_id',
+};
+const DEPENDENCY_FAMILIES_MAP: Readonly<Record<DependencyKind, readonly HostFamily[]>> = {
+  certificates: HOST_FAMILIES,
+  'access-lists': ['proxy-hosts'],
 };
 
 export class GuardrailRefusalError extends NpmSecurityError {
@@ -83,11 +88,21 @@ export function matchedProtectedDomains(
 
 export function assertNotTokenOracle(apiPath: string): void {
   const clean = apiPath.trim().toLowerCase();
-  if (clean === '/tokens' || clean.startsWith('/tokens/')) {
+  if (clean === '/tokens' || clean.startsWith('/tokens/') || clean.includes('/../')) {
     throw new GuardrailRefusalError({
       control: 'D13',
       message: `Upstream path "${apiPath}" is permanently excluded to prevent credential-testing oracle abuse.`,
       remedy: 'Authentication is managed internally by NpmClient; callers never invoke /tokens.',
+    });
+  }
+}
+
+export function assertAuditScopeAllowed(principalHasAudit?: boolean): void {
+  if (principalHasAudit === false) {
+    throw new GuardrailRefusalError({
+      control: 'RBAC_AUDIT_DENIED',
+      message: 'Authenticated HTTP principal lacks the required "npm:audit" scope.',
+      remedy: 'Authenticate with a secops or admin principal holding npm:audit.',
     });
   }
 }
@@ -176,11 +191,24 @@ export function assertCertExportAllowed(runtime: RuntimeConfig): void {
   }
 }
 
+function extractLiveUserEmail(liveUser: Record<string, unknown>, userId: number): string {
+  const email = typeof liveUser.email === 'string' ? liveUser.email.trim().toLowerCase() : '';
+  if (email.length === 0) {
+    throw new GuardrailRefusalError({
+      control: 'S7',
+      message: `Live /users/${userId} response lacks email; refusing fail-closed under S7.`,
+      remedy: 'Inspect or modify the account directly in the Nginx Proxy Manager web UI.',
+    });
+  }
+  return email;
+}
+
 export async function assertNotSelfAccount(
   client: NpmClient,
   userId: number | string
 ): Promise<void> {
-  if (typeof userId === 'string' && userId.trim().toLowerCase() === 'me') {
+  const validated = validateStrictUserId(userId);
+  if (validated === 'me') {
     throw new GuardrailRefusalError({
       control: 'S7',
       message:
@@ -188,13 +216,58 @@ export async function assertNotSelfAccount(
       remedy: 'Modify the MCP service account directly in the Nginx Proxy Manager web UI.',
     });
   }
-  const liveUser = await client.get<Record<string, unknown>>(`/users/${userId}`);
-  const liveEmail = typeof liveUser.email === 'string' ? liveUser.email.trim().toLowerCase() : '';
+  const liveUser = await client.get<Record<string, unknown>>(`/users/${validated}`);
+  const liveEmail = extractLiveUserEmail(liveUser, Number(validated));
   if (liveEmail === client.config.email.trim().toLowerCase()) {
     throw new GuardrailRefusalError({
       control: 'S7',
-      message: `Refused mutation targeting user ${userId}, which is the authenticated MCP service account (no override).`,
+      message: `Refused mutation targeting user ${validated}, which is the authenticated MCP service account (no override).`,
       remedy: 'Modify the MCP service account directly in the Nginx Proxy Manager web UI.',
+    });
+  }
+}
+
+function isProtectedDomainOverrideActive(runtime: RuntimeConfig): boolean {
+  return runtime.allowProtectedDomainOverride;
+}
+
+export function assertIncomingProtectedDomainsClear(
+  runtime: RuntimeConfig,
+  instance: NpmInstanceConfig,
+  domainNames: unknown,
+  context: string
+): void {
+  if (isProtectedDomainOverrideActive(runtime)) {
+    return;
+  }
+  const hits = matchedProtectedDomains(domainNames, instance.protectedDomains);
+  if (hits.length > 0) {
+    throw new GuardrailRefusalError({
+      control: 'S1',
+      message: `Mutation on ${context} would affect protected domain(s): ${hits.join(', ')}.`,
+      remedy:
+        'Override with NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE=true only if MCP access does not traverse this host.',
+    });
+  }
+}
+
+export function assertStreamTargetClear(
+  runtime: RuntimeConfig,
+  instance: NpmInstanceConfig,
+  forwardingHost: unknown,
+  context: string
+): void {
+  if (isProtectedDomainOverrideActive(runtime) || typeof forwardingHost !== 'string') {
+    return;
+  }
+  const normalizedTarget = normalizeDomain(forwardingHost);
+  const hits = matchedProtectedDomains([normalizedTarget], instance.protectedDomains);
+  if (hits.length > 0) {
+    throw new GuardrailRefusalError({
+      control: 'S1',
+      message: `Stream mutation on ${context} targets protected host(s): ${hits.join(', ')}.`,
+      remedy:
+        'Override with NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE=true only if MCP access does not traverse this stream.',
     });
   }
 }
@@ -205,7 +278,7 @@ function assertDomainBearingShape(family: HostFamily, live: Record<string, unkno
       control: 'S1',
       message: `Live /nginx/${family} object lacks domain_names; refusing fail-closed under S1.`,
       remedy:
-        'Inspect the host with the matching get tool or set NPM_ALLOW_SELF_MUTATION=true if safe.',
+        'Inspect hosts with npm_list_* or npm_get_proxy_host, or set NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE=true if safe.',
     });
   }
 }
@@ -217,20 +290,38 @@ export async function assertProtectedDomainsClear(
   hostId: number
 ): Promise<Record<string, unknown>> {
   const live = await client.get<Record<string, unknown>>(`/nginx/${family}/${hostId}`);
-  if (runtime.allowSelfMutation) {
+  if (isProtectedDomainOverrideActive(runtime)) {
     return live;
   }
-  const hits = matchedProtectedDomains(live.domain_names, client.config.protectedDomains);
-  if (hits.length > 0) {
-    throw new GuardrailRefusalError({
-      control: 'S1',
-      message: `Mutation on /nginx/${family}/${hostId} would affect protected domain(s): ${hits.join(', ')}.`,
-      remedy:
-        'Override with NPM_ALLOW_SELF_MUTATION=true only if MCP access does not traverse this host.',
-    });
+  if (family === 'streams') {
+    assertStreamTargetClear(
+      runtime,
+      client.config,
+      live.forwarding_host,
+      `/nginx/streams/${hostId}`
+    );
+    return live;
   }
+  assertIncomingProtectedDomainsClear(
+    runtime,
+    client.config,
+    live.domain_names,
+    `/nginx/${family}/${hostId}`
+  );
   assertDomainBearingShape(family, live);
   return live;
+}
+
+function matchDependentHostRecord(
+  raw: unknown,
+  field: string,
+  targetId: number
+): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object') {
+    return undefined;
+  }
+  const host = raw as Record<string, unknown>;
+  return Number(host[field]) === targetId ? host : undefined;
 }
 
 function hostProtectedHitsForDep(
@@ -239,12 +330,16 @@ function hostProtectedHitsForDep(
   targetId: number,
   protectedDomains: readonly string[]
 ): string[] {
-  if (!raw || typeof raw !== 'object') {
+  const host = matchDependentHostRecord(raw, field, targetId);
+  if (!host) {
     return [];
   }
-  const host = raw as Record<string, unknown>;
-  return Number(host[field]) === targetId
-    ? matchedProtectedDomains(host.domain_names, protectedDomains)
+  const domainHits = matchedProtectedDomains(host.domain_names, protectedDomains);
+  if (domainHits.length > 0) {
+    return domainHits;
+  }
+  return typeof host.forwarding_host === 'string'
+    ? matchedProtectedDomains([host.forwarding_host], protectedDomains)
     : [];
 }
 
@@ -269,18 +364,20 @@ export async function assertProtectedDependentsClear(
   depKind: DependencyKind,
   targetId: number
 ): Promise<void> {
-  if (runtime.allowSelfMutation) {
+  if (isProtectedDomainOverrideActive(runtime)) {
     return;
   }
   const field = DEPENDENCY_FIELD_MAP[depKind];
-  for (const family of HOST_FAMILIES) {
+  const families = DEPENDENCY_FAMILIES_MAP[depKind];
+  for (const family of families) {
     const hosts = await client.get<unknown>(`/nginx/${family}`);
     const hits = findProtectedDependentHits(hosts, field, targetId, client.config.protectedDomains);
     if (hits.length > 0) {
       throw new GuardrailRefusalError({
         control: 'S1',
         message: `Refused mutation on ${depKind}/${targetId}: protected domain(s) ${hits.join(', ')} depend on it via ${family}.`,
-        remedy: 'Detach from protected hosts first or override with NPM_ALLOW_SELF_MUTATION=true.',
+        remedy:
+          'Detach from protected hosts first or override with NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE=true.',
       });
     }
   }

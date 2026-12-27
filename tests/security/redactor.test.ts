@@ -9,8 +9,8 @@ import {
   redactOutbound,
 } from '../../src/security/redactor.js';
 
-describe('REQ-004: Recursive Fail-Closed Exact-Key Redactor', () => {
-  it('REQ-004 scrubs all nested sensitive keys without mutating source objects', () => {
+describe('REQ-004 & REQ-030: Recursive Fail-Closed Exact-Key Redactor', () => {
+  it('REQ-004 scrubs all nested sensitive keys and Basic/Bearer/PEM strings without mutating source objects', () => {
     const source = {
       id: 1,
       items: [{ username: 'alice', password: 'super-secret-password' }],
@@ -29,8 +29,21 @@ describe('REQ-004: Recursive Fail-Closed Exact-Key Redactor', () => {
         jwt: 'j',
         passphrase: 'pp',
         hash: 'h',
+        authorization: 'Bearer raw',
+        cookie: 'sid=123',
+        'set-cookie': 'sid=456',
+        cf_access_client_secret: 'cf-sec',
+        totp_secret: 'totp',
+        api_key: 'ak',
+        apikey: 'ak2',
+        access_token: 'at',
+        refresh_token: 'rt',
+        client_secret: 'cs',
+        signing_secret: 'ss',
+        npm_password: 'np',
       },
       note: 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+      basicNote: 'Authorization: Basic dXNlcjpwYXNzMTIz',
       pem: '-----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----',
       nullVal: null,
       undefVal: undefined,
@@ -38,7 +51,7 @@ describe('REQ-004: Recursive Fail-Closed Exact-Key Redactor', () => {
     };
 
     const scrubbed = redactOutbound(source) as Record<string, any>;
-    expect(SENSITIVE_KEYS.size).toBeGreaterThanOrEqual(13);
+    expect(SENSITIVE_KEYS.size).toBeGreaterThanOrEqual(25);
     expect(scrubbed.items[0].password).toBe(REDACTED);
     expect(scrubbed.meta.dns_provider_credentials).toBe(REDACTED);
     expect(scrubbed.meta.certificate_key).toBe(REDACTED);
@@ -46,6 +59,7 @@ describe('REQ-004: Recursive Fail-Closed Exact-Key Redactor', () => {
       expect(scrubbed.auth[k]).toBe(REDACTED);
     }
     expect(scrubbed.note).toBe(`Authorization: Bearer ${REDACTED}`);
+    expect(scrubbed.basicNote).toBe(`Authorization: Basic ${REDACTED}`);
     expect(scrubbed.pem).toBe(REDACTED);
     expect(scrubbed.nullVal).toBeNull();
     expect(scrubbed.flag).toBe(true);
@@ -77,6 +91,9 @@ describe('REQ-004: Recursive Fail-Closed Exact-Key Redactor', () => {
     expect(() => redactOutbound(Symbol('x'))).toThrow(TypeError);
     expect(redactErrorMessage('Failed with Bearer abcdef123456')).toBe(
       `Failed with Bearer ${REDACTED}`
+    );
+    expect(redactErrorMessage('Failed with Basic YWRtaW46c2VjcmV0')).toBe(
+      `Failed with Basic ${REDACTED}`
     );
   });
 });

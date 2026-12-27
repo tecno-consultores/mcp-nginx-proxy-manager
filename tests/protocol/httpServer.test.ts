@@ -8,9 +8,14 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it } from 'vitest';
+import { NpmClient } from '../../src/client/npmClient.js';
 import { loadRuntimeConfig } from '../../src/config/inventory.js';
-import { loadHttpServerConfigFromEnv, startMcpRuntime } from '../../src/runtime/bootstrap.js';
-import { EXIT_SECURITY, NpmSecurityError } from '../../src/security/errors.js';
+import {
+  createCertMetricsCollector,
+  loadHttpServerConfigFromEnv,
+  startMcpRuntime,
+} from '../../src/runtime/bootstrap.js';
+import { EXIT_SECURITY, NpmConfigError, NpmSecurityError } from '../../src/security/errors.js';
 import {
   HttpSlidingWindowRateLimiter,
   type HttpAuditRecord,
@@ -79,7 +84,7 @@ function rawHttpRequest(opts: {
   });
 }
 
-describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTTP & Runtime Bootstrap', () => {
+describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTTP, Shared State, Batch Limits & Metrics', () => {
   it('REQ-020 normalizes Host headers and IPv4-mapped remote IPs cleanly', () => {
     expect(normalizeHostHeader(undefined)).toBe('');
     expect(normalizeHostHeader('LOCALHOST:3000')).toBe('localhost');
@@ -90,7 +95,7 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
     expect(normalizeRemoteIp('::1')).toBe('::1');
   });
 
-  it('REQ-020..REQ-023 serves hardened /healthz, RFC 9728 metadata, /metrics, and /mcp over loopback', async () => {
+  it('REQ-020..REQ-023, REQ-033 & REQ-034 serves /healthz, RFC 9728, /metrics (npm:audit), shared planner & batch limits', async () => {
     const fake = new FakeNpmServer();
     const auditRecords: HttpAuditRecord[] = [];
     const errors: string[] = [];
@@ -100,15 +105,17 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       NPM_PASSWORD: 'correct-secret',
       NPM_OFFLINE: 'true',
       NPM_ALLOW_WRITES: 'true',
+      NPM_APPROVAL_MODE: 'code-only',
+      NPM_PLAN_SIGNING_SECRET: 's'.repeat(40),
     });
 
     const limiter = new HttpSlidingWindowRateLimiter({
       maxReadsPerMinute: 20,
-      maxMutationsPerMinute: 1,
+      maxMutationsPerMinute: 4,
     });
     const server = createStreamableHttpServer({
       runtime,
-      auth: { bearerToken: TOKEN, defaultRole: 'operator', defaultToolsetProfile: 'full' },
+      auth: { bearerToken: TOKEN, defaultRole: 'admin', defaultToolsetProfile: 'full' },
       serverDeps: { clientDeps: { fetchFn: fake.createFetch() } },
       rateLimiter: limiter,
       auditSink: (r) => auditRecords.push(r),
@@ -122,14 +129,12 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
     const port = (server.address() as { port: number }).port;
 
     try {
-      // 1. /healthz with OWASP OSHP headers
       const healthz = await rawHttpRequest({ port, method: 'GET', path: '/healthz?ping=1' });
       expect(healthz.status).toBe(200);
       for (const [k, v] of Object.entries(OSHP_SECURITY_HEADERS)) {
         expect(healthz.headers[k.toLowerCase()]).toBe(v);
       }
 
-      // 2. RFC 9728 /.well-known/oauth-protected-resource
       const meta = await rawHttpRequest({
         port,
         method: 'GET',
@@ -138,7 +143,6 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       expect(meta.status).toBe(200);
       expect(meta.body).toContain('npm:mutate');
 
-      // 3. /metrics auth (401 without token, 405 on POST, 200 Prometheus with cert gauge)
       expect((await rawHttpRequest({ port, method: 'GET', path: '/metrics' })).status).toBe(401);
       expect((await rawHttpRequest({ port, method: 'POST', path: '/metrics' })).status).toBe(405);
       const metrics = await rawHttpRequest({
@@ -153,7 +157,6 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
         'npm_certificate_expiry_timestamp_seconds{instance="default",domain="app.example.com"} 1798588800'
       );
 
-      // 4. Disallowed Host header -> 403; unknown path -> 404
       const badHost = await rawHttpRequest({
         port,
         method: 'GET',
@@ -163,7 +166,6 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       expect(badHost.status).toBe(403);
       expect((await rawHttpRequest({ port, method: 'GET', path: '/nope' })).status).toBe(404);
 
-      // 5. /mcp protocol guards: 405 GET, 401 unauth, 415 bad content-type, 400 invalid JSON, 413 >1MiB
       expect((await rawHttpRequest({ port, method: 'GET', path: '/mcp' })).status).toBe(405);
       expect((await rawHttpRequest({ port, method: 'POST', path: '/mcp' })).status).toBe(401);
       expect(
@@ -211,7 +213,6 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
         ).status
       ).toBe(413);
 
-      // 6. Real MCP Streamable HTTP tools/call (read tool + mutation rate limit check)
       const mcpHeaders = {
         Authorization: `Bearer ${TOKEN}`,
         'Content-Type': 'application/json',
@@ -232,7 +233,6 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       expect(callRead.status).toBe(200);
       expect(callRead.body).toContain('npm.protected.local');
 
-      // Empty JSON body & non-tools/call RPC (tools/list + null params)
       const listRes = await rawHttpRequest({
         port,
         method: 'POST',
@@ -241,66 +241,165 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
         body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/list' }),
       });
       expect(listRes.status).toBe(200);
-      const emptyRes = await rawHttpRequest({
-        port,
-        method: 'POST',
-        path: '/mcp',
-        headers: mcpHeaders,
-        body: '',
-      });
-      expect(emptyRes.status).toBeGreaterThanOrEqual(400);
-      const badParamsRes = await rawHttpRequest({
-        port,
-        method: 'POST',
-        path: '/mcp',
-        headers: mcpHeaders,
-        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: null }),
-      });
-      expect(badParamsRes.status).toBeGreaterThanOrEqual(200);
-      const nullBodyRes = await rawHttpRequest({
-        port,
-        method: 'POST',
-        path: '/mcp',
-        headers: mcpHeaders,
-        body: 'null',
-      });
-      expect(nullBodyRes.status).toBeGreaterThanOrEqual(200);
+      expect(
+        (
+          await rawHttpRequest({
+            port,
+            method: 'POST',
+            path: '/mcp',
+            headers: mcpHeaders,
+            body: '',
+          })
+        ).status
+      ).toBeGreaterThanOrEqual(400);
+      expect(
+        (
+          await rawHttpRequest({
+            port,
+            method: 'POST',
+            path: '/mcp',
+            headers: mcpHeaders,
+            body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: null }),
+          })
+        ).status
+      ).toBeGreaterThanOrEqual(200);
+      expect(
+        (
+          await rawHttpRequest({
+            port,
+            method: 'POST',
+            path: '/mcp',
+            headers: mcpHeaders,
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 11,
+              method: 'tools/call',
+              params: { name: 123 },
+            }),
+          })
+        ).status
+      ).toBeGreaterThanOrEqual(200);
+      expect(
+        (
+          await rawHttpRequest({
+            port,
+            method: 'POST',
+            path: '/mcp',
+            headers: mcpHeaders,
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 12,
+              method: 'tools/call',
+              params: { name: 'npm_list_instances' },
+            }),
+          })
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await rawHttpRequest({
+            port,
+            method: 'POST',
+            path: '/mcp',
+            headers: mcpHeaders,
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 13,
+              method: 'tools/call',
+              params: {
+                name: 'npm_diff_config',
+                arguments: { mode: 'save_golden', baseline_path: 'b.json' },
+              },
+            }),
+          })
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await rawHttpRequest({
+            port,
+            method: 'POST',
+            path: '/mcp',
+            headers: mcpHeaders,
+            body: 'null',
+          })
+        ).status
+      ).toBeGreaterThanOrEqual(200);
 
-      const mutBody = JSON.stringify({
+      // REQ-034: Shared HybridSafeModePlanner across 2 separate stateless HTTP requests (plan -> apply)
+      const planHttp = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/mcp',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 20,
+          method: 'tools/call',
+          params: {
+            name: 'npm_plan_destructive_change',
+            arguments: { action: 'disable', resource_path: '/nginx/proxy-hosts', target_id: 1 },
+          },
+        }),
+      });
+      expect(planHttp.status).toBe(200);
+      const planIdMatch = /plan_[0-9a-f]{16}/.exec(planHttp.body);
+      const codeMatch = /"approvalCode"\s*:\s*"([0-9A-F]{8})"/.exec(planHttp.body);
+      expect(planIdMatch).not.toBeNull();
+      expect(codeMatch).not.toBeNull();
+
+      const applyHttp = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/mcp',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 21,
+          method: 'tools/call',
+          params: {
+            name: 'npm_apply_planned_change',
+            arguments: { plan_id: planIdMatch![0], approval_code: codeMatch![1] },
+          },
+        }),
+      });
+      expect(applyHttp.status).toBe(200);
+      expect(applyHttp.body).toContain('"applied":true');
+
+      // Audit record captured resource and targetId from tool args
+      expect(
+        auditRecords.some(
+          (r) =>
+            r.tool === 'npm_plan_destructive_change' &&
+            r.resource === '/nginx/proxy-hosts' &&
+            r.targetId === '1'
+        )
+      ).toBe(true);
+
+      // REQ-034: JSON-RPC batch charges mutation bucket for every mutation call in batch (exceeds 4 remaining -> 429)
+      const batchMut = [1, 2, 3, 4].map((i) => ({
         jsonrpc: '2.0',
-        id: 2,
+        id: 30 + i,
         method: 'tools/call',
         params: {
           name: 'npm_create_proxy_host',
           arguments: {
-            domain_names: ['http-test.example.com'],
+            domain_names: [`b${i}.example.com`],
             forward_scheme: 'http',
             forward_host: '10.0.0.8',
             forward_port: 8080,
             dry_run: true,
           },
         },
-      });
-      const mut1 = await rawHttpRequest({
+      }));
+      const batchRes = await rawHttpRequest({
         port,
         method: 'POST',
         path: '/mcp',
         headers: mcpHeaders,
-        body: mutBody,
+        body: JSON.stringify(batchMut),
       });
-      expect(mut1.status).toBe(200);
-      const mut2 = await rawHttpRequest({
-        port,
-        method: 'POST',
-        path: '/mcp',
-        headers: mcpHeaders,
-        body: mutBody,
-      });
-      expect(mut2.status).toBe(429);
-
-      expect(auditRecords.some((r) => r.tool === 'npm_list_instances' && r.status === 200)).toBe(
-        true
-      );
+      expect(batchRes.status).toBe(429);
       expect(errors).toEqual([]);
     } finally {
       await new Promise<void>((resolve, reject) =>
@@ -309,7 +408,7 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
     }
   });
 
-  it('REQ-021 & REQ-022 enforces CIDR allowlist, non-mcp 429, /healthz public-IP block, and startMcpRuntime lifecycle', async () => {
+  it('REQ-021, REQ-022, REQ-033 & REQ-034 enforces viewer 403 on /metrics, static role/profile env, TTL cert collector & lifecycle', async () => {
     const fake = new FakeNpmServer();
     const baseEnv = {
       NPM_URL: 'http://npm.protected.local:81',
@@ -318,7 +417,6 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       NPM_OFFLINE: 'true',
     };
 
-    // Fail-closed exit code 6 when HTTP started without auth
     try {
       await startMcpRuntime({ mode: 'http', env: baseEnv });
       expect.unreachable();
@@ -327,7 +425,7 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       expect((err as NpmSecurityError).exitCode).toBe(EXIT_SECURITY);
     }
 
-    // Parse full env config including JWT, CIDR, hosts, audit log
+    // Static role/profile & cert metrics TTL env parsing + validation
     const dir = makeTempDir();
     const auditPath = path.join(dir, 'http-audit.ndjson');
     const rbacPath = path.join(dir, 'rbac.yaml');
@@ -340,6 +438,9 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       MCP_HTTP_HOST: LOOPBACK_V4,
       MCP_HTTP_PORT: '3005',
       MCP_HTTP_TOKEN: TOKEN,
+      MCP_HTTP_STATIC_ROLE: 'secops',
+      MCP_HTTP_STATIC_PROFILE: 'tls-ops',
+      MCP_HTTP_CERT_METRICS_TTL_MS: '15000',
       MCP_RBAC_TOKENS_FILE: rbacPath,
       MCP_JWT_ALG: 'ES256',
       MCP_JWT_ISSUER: 'https://idp.example.com',
@@ -349,25 +450,92 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       MCP_HTTP_AUDIT_LOG_PATH: auditPath,
     });
     expect(parsedCfg.port).toBe(3005);
+    expect(parsedCfg.certMetricsTtlMs).toBe(15_000);
+    expect(parsedCfg.auth?.defaultRole).toBe('secops');
+    expect(parsedCfg.auth?.defaultToolsetProfile).toBe('tls-ops');
     expect(parsedCfg.allowedClientCidrs).toEqual(['127.0.0.0/8']);
+    expect(() =>
+      loadHttpServerConfigFromEnv({ MCP_HTTP_TOKEN: TOKEN, MCP_HTTP_STATIC_ROLE: 'god' })
+    ).toThrow(NpmConfigError);
+    expect(() =>
+      loadHttpServerConfigFromEnv({ MCP_HTTP_TOKEN: TOKEN, MCP_HTTP_STATIC_PROFILE: 'invalid' })
+    ).toThrow(NpmConfigError);
+    expect(() =>
+      loadHttpServerConfigFromEnv({ MCP_HTTP_TOKEN: TOKEN, MCP_HTTP_CERT_METRICS_TTL_MS: '50' })
+    ).toThrow(NpmConfigError);
+    expect(() =>
+      loadHttpServerConfigFromEnv({ MCP_HTTP_TOKEN: TOKEN, MCP_JWT_ALG: 'HS256' })
+    ).toThrow(NpmConfigError);
+    expect(() =>
+      loadHttpServerConfigFromEnv({ MCP_HTTP_PORT: 'bad', MCP_HTTP_ALLOWED_HOSTS: ' , ' })
+    ).toThrow(NpmConfigError);
     expect(
-      loadHttpServerConfigFromEnv({ MCP_HTTP_PORT: 'bad', MCP_HTTP_ALLOWED_HOSTS: ' , ' }).port
-    ).toBe(3000);
+      loadHttpServerConfigFromEnv({ MCP_HTTP_ALLOWED_HOSTS: ' , ' }).allowedHosts
+    ).toBeUndefined();
     expect(loadHttpServerConfigFromEnv().port).toBe(3000);
 
-    // Preload 0600 JWT PEM key + getCertMetrics + jwtIssuer + allowedHosts in startMcpRuntime
+    // REQ-034: Lazy TTL single-flight fail-soft cert metrics collector
+    let clock = 100_000;
+    const rt = loadRuntimeConfig(baseEnv);
+    const certFake = new FakeNpmServer();
+    certFake.certificates.set(9, { id: 9, expires_on: '2027-01-01T00:00:00.000Z' }); // no domain_names -> cert-9
+    certFake.certificates.set(10, { id: 10, expires_on: 'invalid-date' }); // skipped
+    certFake.certificates.set(11, { expires_on: '2027-02-01T00:00:00.000Z' }); // no id -> cert-unknown
+    const certClient = new NpmClient(rt.instances.get('default')!, {
+      fetchFn: certFake.createFetch(),
+    });
+    const collector = createCertMetricsCollector(
+      new Map([['default', certClient]]),
+      60_000,
+      () => clock
+    );
+    const [s1, s2] = await Promise.all([collector(), collector()]);
+    expect(s1.length).toBe(4);
+    expect(s2.length).toBe(4);
+    expect(s1.some((x) => x.domain === 'cert-9')).toBe(true);
+    expect(s1.some((x) => x.domain === 'cert-unknown')).toBe(true);
+    const callsAfterFirst = certFake.requestCount;
+    const s3 = await collector();
+    expect(s3.length).toBe(4);
+    expect(certFake.requestCount).toBe(callsAfterFirst);
+    clock += 61_000;
+    await collector();
+    expect(certFake.requestCount).toBeGreaterThan(callsAfterFirst);
+
+    const nonArrayCertClient = new NpmClient(rt.instances.get('default')!, {
+      fetchFn: async (input) => {
+        const u = input instanceof URL ? input.toString() : '';
+        if (u.endsWith('/api/tokens')) {
+          return new Response(JSON.stringify({ token: 'tok' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ not: 'array' }), { status: 200 });
+      },
+    });
+    expect(await createCertMetricsCollector(new Map([['default', nonArrayCertClient]]))()).toEqual(
+      []
+    );
+
+    // Fail-soft when upstream fails
+    const failClient = new NpmClient(rt.instances.get('default')!, {
+      fetchFn: async () => {
+        throw new Error('upstream down');
+      },
+    });
+    const failCollector = createCertMetricsCollector(new Map([['default', failClient]]), 60_000);
+    expect(await failCollector()).toEqual([]);
+
     const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
     const jwtPemPath = path.join(dir, 'jwt.pub.pem');
     fs.writeFileSync(jwtPemPath, ec.publicKey.export({ type: 'spki', format: 'pem' }), {
       mode: 0o600,
     });
 
-    // Start real HTTP runtime via startMcpRuntime with audit sink, JWT PEM, cert metrics & CIDR check
     const runningHttp = await startMcpRuntime({
       mode: 'http',
       env: {
         ...baseEnv,
         MCP_HTTP_TOKEN: TOKEN,
+        MCP_HTTP_STATIC_ROLE: 'secops',
         MCP_RBAC_TOKENS_FILE: rbacPath,
         P1_TOK: 'p'.repeat(40),
         MCP_JWT_PUBLIC_KEY_FILE: jwtPemPath,
@@ -380,11 +548,26 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       hostOverride: LOOPBACK_V4,
       portOverride: 0,
       serverDeps: { clientDeps: { fetchFn: fake.createFetch() } },
-      getCertMetrics: () => [],
     });
     try {
       const h = await rawHttpRequest({ port: runningHttp.port!, method: 'GET', path: '/healthz' });
       expect(h.status).toBe(200);
+      // REQ-033: Viewer RBAC token gets 403 on /metrics, secops static token gets 200 with live cert gauges!
+      const mViewer = await rawHttpRequest({
+        port: runningHttp.port!,
+        method: 'GET',
+        path: '/metrics',
+        headers: { Authorization: `Bearer ${'p'.repeat(40)}` },
+      });
+      expect(mViewer.status).toBe(403);
+      const mSecops = await rawHttpRequest({
+        port: runningHttp.port!,
+        method: 'GET',
+        path: '/metrics',
+        headers: { Authorization: `Bearer ${TOKEN}` },
+      });
+      expect(mSecops.status).toBe(200);
+      expect(mSecops.body).toContain('npm_certificate_expiry_timestamp_seconds');
       expect(fs.existsSync(auditPath)).toBe(true);
     } finally {
       await runningHttp.close();
@@ -395,7 +578,7 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
     const errAudit: HttpAuditRecord[] = [];
     const publicIpAndErrServer = createStreamableHttpServer({
       runtime: loadRuntimeConfig(baseEnv),
-      auth: { bearerToken: TOKEN },
+      auth: { bearerToken: TOKEN, defaultRole: 'secops' },
       resolveRemoteIp: () => '8.8.8.8',
       auditSink: (r) => errAudit.push(r),
       errorLogger: (msg) => loggedErrors.push(msg),
@@ -424,10 +607,10 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       );
     }
 
-    // Metrics without getCertMetrics hook uses empty samples cleanly
+    // Default viewer static token gets 403 on /metrics; secops gets 200 without getCertMetrics hook
     const plainMetricsServer = createStreamableHttpServer({
       runtime: loadRuntimeConfig(baseEnv),
-      auth: { bearerToken: TOKEN },
+      auth: { bearerToken: TOKEN, defaultRole: 'secops' },
     });
     await new Promise<void>((resolve) => plainMetricsServer.listen(0, LOOPBACK_V4, resolve));
     const mPort = (plainMetricsServer.address() as { port: number }).port;
@@ -484,16 +667,15 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       );
     }
 
-    // Minimal startMcpRuntime HTTP with defaults (no hostOverride, portOverride, auditLogPath, jwt, rbac)
     const minimalHttp = await startMcpRuntime({
       mode: 'http',
       env: { ...baseEnv, MCP_HTTP_TOKEN: TOKEN, MCP_HTTP_PORT: '0' },
       runtime: loadRuntimeConfig(baseEnv),
+      serverDeps: { clients: new Map([['default', certClient]]) },
     });
     expect(minimalHttp.host).toBe(LOOPBACK_V4);
     await minimalHttp.close();
 
-    // Custom resourceOrigin & authorizationServers in metadata and WWW-Authenticate
     const customMetaServer = createStreamableHttpServer({
       runtime: loadRuntimeConfig(baseEnv),
       auth: { bearerToken: TOKEN },
@@ -517,7 +699,6 @@ describe('REQ-020, REQ-021, REQ-022 & REQ-023: Hardened Stateless Streamable HTT
       );
     }
 
-    // Start stdio runtime over InMemoryTransport (with and without serverDeps)
     const [, serverTransport] = InMemoryTransport.createLinkedPair();
     const runningStdio = await startMcpRuntime({
       mode: 'stdio',

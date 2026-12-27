@@ -6,7 +6,12 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EXIT_SECURITY, NpmSecurityError } from '../../src/security/errors.js';
-import { assertSecureFile, readSecureTextFile } from '../../src/security/fileGuard.js';
+import {
+  assertSecureFile,
+  readSecureTextFile,
+  resolveConfinedOutputPath,
+  writeAtomicFile0600,
+} from '../../src/security/fileGuard.js';
 
 const tempDirs: string[] = [];
 
@@ -22,7 +27,7 @@ afterEach(() => {
   }
 });
 
-describe('REQ-002: Secure File Guard (0600 & Anti-Symlink)', () => {
+describe('REQ-002 & REQ-031: Secure File Guard (0600, Anti-Symlink, NPM_OUTPUT_DIR Confinement & Atomic Writes)', () => {
   it('REQ-002 reads a valid 0600 regular file', () => {
     const dir = makeTempDir();
     const target = path.join(dir, 'secret.yaml');
@@ -48,26 +53,29 @@ describe('REQ-002: Secure File Guard (0600 & Anti-Symlink)', () => {
     const dir = makeTempDir();
     const missing = path.join(dir, 'nope.yaml');
     expectSecCode(() => assertSecureFile(missing), 'FILE_NOT_FOUND', /does not exist/);
+    expectSecCode(() => readSecureTextFile(missing), 'FILE_NOT_FOUND', /does not exist/);
     expectSecCode(() => assertSecureFile(dir), 'NOT_A_FILE', /not a regular file/);
+    expectSecCode(() => readSecureTextFile(dir), 'NOT_A_FILE', /not a regular file/);
 
     const real = path.join(dir, 'real.yaml');
     fs.writeFileSync(real, 'x', { mode: 0o600 });
     const link = path.join(dir, 'link.yaml');
     fs.symlinkSync(real, link);
     expectSecCode(() => assertSecureFile(link), 'SYMLINK_BLOCKED', /Refusing symlink/);
+    expectSecCode(() => readSecureTextFile(link), 'SYMLINK_BLOCKED', /Refusing symlink/);
 
     const wide = path.join(dir, 'wide.yaml');
     fs.writeFileSync(wide, 'x', { mode: 0o640 });
     fs.chmodSync(wide, 0o640);
     expectSecCode(() => assertSecureFile(wide), 'INSECURE_FILE_MODE', /0640.*0600/);
+    expectSecCode(() => readSecureTextFile(wide), 'INSECURE_FILE_MODE', /0640.*0600/);
 
     const big = path.join(dir, 'big.yaml');
     fs.writeFileSync(big, 'abcdef', { mode: 0o600 });
-    // Exact boundary size === maxBytes passes; size === maxBytes + 1 rejected with FILE_TOO_LARGE
     expect(assertSecureFile(big, 6)).toBe(path.resolve(big));
     expectSecCode(() => assertSecureFile(big, 5), 'FILE_TOO_LARGE', /maximum size/);
+    expectSecCode(() => readSecureTextFile(big, 5), 'FILE_TOO_LARGE', /maximum size/);
 
-    // Parent directory symlink escape
     const realSub = path.join(dir, 'realsub');
     fs.mkdirSync(realSub);
     const inner = path.join(realSub, 'inv.yaml');
@@ -79,5 +87,86 @@ describe('REQ-002: Secure File Guard (0600 & Anti-Symlink)', () => {
       'SYMLINK_BLOCKED',
       /Parent directory contains a symlink/
     );
+  });
+
+  it('REQ-031 confines paths strictly inside NPM_OUTPUT_DIR and writes atomic 0600 files/buffers with O_NOFOLLOW', () => {
+    const root = makeTempDir();
+    const outDir = path.join(root, 'output');
+    const outsideFile = path.join(root, 'outside.json');
+
+    // Missing NPM_OUTPUT_DIR fails closed
+    expect(() =>
+      resolveConfinedOutputPath({ outputDir: undefined, requestedPath: 'a.json' })
+    ).toThrow(/NPM_OUTPUT_DIR/);
+    expect(() => resolveConfinedOutputPath({ outputDir: '   ', requestedPath: 'a.json' })).toThrow(
+      /NPM_OUTPUT_DIR/
+    );
+    expect(() =>
+      resolveConfinedOutputPath({ outputDir: outDir, requestedPath: 'a.json', createBase: false })
+    ).toThrow(/does not exist/);
+
+    // Base as regular file fails closed
+    fs.writeFileSync(outsideFile, 'x', { mode: 0o600 });
+    expect(() =>
+      resolveConfinedOutputPath({ outputDir: outsideFile, requestedPath: 'a.json' })
+    ).toThrow(/not a directory/);
+
+    // Valid relative & absolute paths inside outDir succeed
+    const relResolved = resolveConfinedOutputPath({
+      outputDir: outDir,
+      requestedPath: 'sub/golden.json',
+      createBase: true,
+    });
+    expect(relResolved).toBe(path.join(outDir, 'sub', 'golden.json'));
+    const absResolved = resolveConfinedOutputPath({
+      outputDir: outDir,
+      requestedPath: path.join(outDir, 'ok.json'),
+    });
+    expect(absResolved).toBe(path.join(outDir, 'ok.json'));
+    expect(
+      resolveConfinedOutputPath({ outputDir: outDir, requestedPath: outDir, allowBaseItself: true })
+    ).toBe(outDir);
+    expect(() =>
+      resolveConfinedOutputPath({
+        outputDir: outDir,
+        requestedPath: outDir,
+        allowBaseItself: false,
+      })
+    ).toThrow(/escapes/);
+
+    // Traversal & absolute escapes fail closed
+    expect(() =>
+      resolveConfinedOutputPath({ outputDir: outDir, requestedPath: '../outside.json' })
+    ).toThrow(/escapes/);
+    expect(() =>
+      resolveConfinedOutputPath({ outputDir: outDir, requestedPath: '/etc/passwd' })
+    ).toThrow(/escapes/);
+    expect(() => resolveConfinedOutputPath({ outputDir: outDir, requestedPath: '' })).toThrow(
+      /must not be empty/
+    );
+
+    // Symlink inside base or symlink base itself refused
+    const symOut = path.join(root, 'sym-out');
+    fs.symlinkSync(outDir, symOut);
+    expect(() => resolveConfinedOutputPath({ outputDir: symOut, requestedPath: 'a.json' })).toThrow(
+      /Refusing symlink/
+    );
+
+    // Atomic 0600 text & binary writes
+    const textDest = path.join(outDir, 'nested', 'data.json');
+    writeAtomicFile0600(textDest, '{"ok":true}\n');
+    expect(fs.statSync(textDest).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(textDest, 'utf8')).toBe('{"ok":true}\n');
+
+    const binDest = path.join(outDir, 'cert.zip');
+    writeAtomicFile0600(binDest, Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    expect(fs.statSync(binDest).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(binDest).subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+
+    // Overwriting a symlink target is refused fail-closed
+    const linkDest = path.join(outDir, 'symlink-target.json');
+    fs.symlinkSync(outsideFile, linkDest);
+    expect(() => writeAtomicFile0600(linkDest, 'pwn')).toThrow(NpmSecurityError);
+    expect(fs.readFileSync(outsideFile, 'utf8')).toBe('x');
   });
 });

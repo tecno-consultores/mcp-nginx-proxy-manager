@@ -7,7 +7,12 @@ import { z } from 'zod';
 import type { ToolsetProfile } from '../config/inventory.js';
 import { NpmConfigError, NpmSecurityError } from './errors.js';
 import { readSecureTextFile } from './fileGuard.js';
-import { verifyPemJwt, type JwtSupportedAlg, type VerifiedJwtClaims } from './jwtVerifier.js';
+import {
+  createJwtPublicKeyObject,
+  verifyPemJwt,
+  type JwtSupportedAlg,
+  type VerifiedJwtClaims,
+} from './jwtVerifier.js';
 
 export const NPM_TOOLSET_PROFILES = ['sre-ro', 'proxy-ops', 'tls-ops', 'full'] as const;
 export const OPERATOR_ROLES = ['viewer', 'secops', 'operator', 'admin'] as const;
@@ -26,14 +31,34 @@ export interface ScopedPrincipal {
   readonly toolsetProfile: ToolsetProfile;
 }
 
+const ScopedTokenEntrySchema = z
+  .object({
+    principal_id: z.string().min(1).max(128),
+    token_env: z.string().regex(/^[A-Z_][A-Z0-9_]*$/),
+    role: z.enum(OPERATOR_ROLES),
+    scopes: z.array(z.enum(NPM_MCP_SCOPES)).min(1).optional(),
+    toolset_profile: z.enum(NPM_TOOLSET_PROFILES).optional(),
+  })
+  .strict();
+
+const ScopedTokensFileSchema = z
+  .object({
+    tokens: z.array(ScopedTokenEntrySchema).min(1),
+  })
+  .strict();
+
+export type ScopedTokenEntry = z.infer<typeof ScopedTokenEntrySchema>;
+
 export interface HttpAuthConfig {
   readonly bearerToken?: string;
   readonly defaultRole?: OperatorRole;
   readonly defaultToolsetProfile?: ToolsetProfile;
   readonly scopedTokensFile?: string;
   readonly preloadedScopedTokensRaw?: string;
+  readonly preloadedScopedTokens?: readonly ScopedTokenEntry[];
   readonly jwtPubkeyFile?: string;
   readonly preloadedJwtPublicKeyPem?: string;
+  readonly preloadedJwtPublicKeyObj?: crypto.KeyObject;
   readonly jwtAlg?: JwtSupportedAlg;
   readonly jwtIssuer?: string;
   readonly jwtAudience?: string;
@@ -55,24 +80,6 @@ const PROFILE_SET: ReadonlySet<string> = new Set(NPM_TOOLSET_PROFILES);
 const ROLE_SET: ReadonlySet<string> = new Set(OPERATOR_ROLES);
 const SCOPE_SET: ReadonlySet<string> = new Set(NPM_MCP_SCOPES);
 
-const ScopedTokenEntrySchema = z
-  .object({
-    principal_id: z.string().min(1).max(128),
-    token_env: z.string().regex(/^[A-Z_][A-Z0-9_]*$/),
-    role: z.enum(OPERATOR_ROLES),
-    scopes: z.array(z.enum(NPM_MCP_SCOPES)).min(1).optional(),
-    toolset_profile: z.enum(NPM_TOOLSET_PROFILES).optional(),
-  })
-  .strict();
-
-const ScopedTokensFileSchema = z
-  .object({
-    tokens: z.array(ScopedTokenEntrySchema).min(1),
-  })
-  .strict();
-
-type ScopedTokenEntry = z.infer<typeof ScopedTokenEntrySchema>;
-
 function sha256Digest(value: string): Buffer {
   return crypto.createHash('sha256').update(value, 'utf8').digest();
 }
@@ -93,20 +100,55 @@ function extractBearerValue(authHeader: string | undefined): string | null {
   return candidate.length > 0 ? candidate : null;
 }
 
+function hasAnyJwtField(config: HttpAuthConfig): boolean {
+  return Boolean(
+    config.preloadedJwtPublicKeyObj ||
+    config.preloadedJwtPublicKeyPem ||
+    config.jwtPubkeyFile ||
+    config.jwtIssuer ||
+    config.jwtAudience
+  );
+}
+
 function hasJwtConfig(config: HttpAuthConfig): boolean {
-  const hasPem = Boolean(config.preloadedJwtPublicKeyPem || config.jwtPubkeyFile);
-  return Boolean(hasPem && config.jwtIssuer && config.jwtAudience);
+  const hasKey = Boolean(
+    config.preloadedJwtPublicKeyObj || config.preloadedJwtPublicKeyPem || config.jwtPubkeyFile
+  );
+  return Boolean(hasKey && config.jwtIssuer && config.jwtAudience);
 }
 
 function hasScopedConfig(config: HttpAuthConfig): boolean {
-  return Boolean(config.preloadedScopedTokensRaw !== undefined || config.scopedTokensFile);
+  return Boolean(
+    config.preloadedScopedTokens !== undefined ||
+    config.preloadedScopedTokensRaw !== undefined ||
+    config.scopedTokensFile
+  );
 }
 
 function hasAnyAuthMode(config: HttpAuthConfig | undefined): config is HttpAuthConfig {
   return Boolean(config && (config.bearerToken || hasScopedConfig(config) || hasJwtConfig(config)));
 }
 
+export function parseScopedTokensYaml(raw: string): readonly ScopedTokenEntry[] {
+  const parsed = ScopedTokensFileSchema.safeParse(parseYaml(raw));
+  if (!parsed.success) {
+    throw new NpmConfigError('Invalid scoped RBAC tokens YAML file.');
+  }
+  return parsed.data.tokens;
+}
+
+function assertNoPartialJwtConfig(config: HttpAuthConfig): void {
+  if (hasAnyJwtField(config) && !hasJwtConfig(config)) {
+    throw new NpmConfigError(
+      'Incomplete JWT auth config: MCP_JWT_PUBLIC_KEY_FILE, MCP_JWT_ISSUER, and MCP_JWT_AUDIENCE must all be set.'
+    );
+  }
+}
+
 export function assertHttpAuthConfigured(config: HttpAuthConfig | undefined): HttpAuthConfig {
+  if (config) {
+    assertNoPartialJwtConfig(config);
+  }
   if (!hasAnyAuthMode(config)) {
     throw new NpmSecurityError(
       'HTTP transport requires at least one authentication mode: MCP_HTTP_TOKEN (>=32 chars), MCP_RBAC_TOKENS_FILE (0600 YAML), or MCP_JWT_PUBLIC_KEY_FILE (+ issuer/audience).',
@@ -120,6 +162,38 @@ export function assertHttpAuthConfigured(config: HttpAuthConfig | undefined): Ht
     );
   }
   return config;
+}
+
+function preloadScopedEntries(config: HttpAuthConfig): readonly ScopedTokenEntry[] | undefined {
+  if (config.preloadedScopedTokens !== undefined) {
+    return config.preloadedScopedTokens;
+  }
+  const raw =
+    config.preloadedScopedTokensRaw ??
+    (config.scopedTokensFile ? readSecureTextFile(config.scopedTokensFile) : undefined);
+  return raw !== undefined ? parseScopedTokensYaml(raw) : undefined;
+}
+
+function preloadJwtKey(config: HttpAuthConfig): crypto.KeyObject | undefined {
+  if (!hasJwtConfig(config)) {
+    return undefined;
+  }
+  if (config.preloadedJwtPublicKeyObj) {
+    return config.preloadedJwtPublicKeyObj;
+  }
+  const pem = config.preloadedJwtPublicKeyPem ?? readSecureTextFile(config.jwtPubkeyFile!);
+  return createJwtPublicKeyObject(pem, config.jwtAlg ?? 'ES256');
+}
+
+export function prepareHttpAuthConfig(config: HttpAuthConfig | undefined): HttpAuthConfig {
+  const valid = assertHttpAuthConfigured(config);
+  const preloadedScopedTokens = preloadScopedEntries(valid);
+  const preloadedJwtPublicKeyObj = preloadJwtKey(valid);
+  return {
+    ...valid,
+    ...(preloadedScopedTokens ? { preloadedScopedTokens } : {}),
+    ...(preloadedJwtPublicKeyObj ? { preloadedJwtPublicKeyObj } : {}),
+  };
 }
 
 function filterValidScopes(rawScopes: readonly string[]): Set<NpmMcpScope> {
@@ -156,8 +230,12 @@ function buildPrincipalFromJwt(
   };
 }
 
-function resolveJwtPem(config: HttpAuthConfig): string {
-  return config.preloadedJwtPublicKeyPem ?? readSecureTextFile(config.jwtPubkeyFile!);
+function resolveJwtVerifierKey(config: HttpAuthConfig) {
+  if (config.preloadedJwtPublicKeyObj) {
+    return { publicKeyObject: config.preloadedJwtPublicKeyObj };
+  }
+  const pem = config.preloadedJwtPublicKeyPem ?? readSecureTextFile(config.jwtPubkeyFile!);
+  return { publicKeyPem: pem };
 }
 
 function tryAuthenticateJwt(
@@ -169,7 +247,7 @@ function tryAuthenticateJwt(
     return null;
   }
   const claims = verifyPemJwt(token, {
-    publicKeyPem: resolveJwtPem(config),
+    ...resolveJwtVerifierKey(config),
     expectedAlg: config.jwtAlg ?? 'ES256',
     issuer: config.jwtIssuer!,
     audience: config.jwtAudience!,
@@ -204,11 +282,14 @@ function toScopedPrincipal(
   };
 }
 
-function resolveScopedRaw(config: HttpAuthConfig): string | null {
-  if (config.preloadedScopedTokensRaw !== undefined) {
-    return config.preloadedScopedTokensRaw;
+function resolveScopedEntries(config: HttpAuthConfig): readonly ScopedTokenEntry[] | null {
+  if (config.preloadedScopedTokens !== undefined) {
+    return config.preloadedScopedTokens;
   }
-  return config.scopedTokensFile ? readSecureTextFile(config.scopedTokensFile) : null;
+  const raw =
+    config.preloadedScopedTokensRaw ??
+    (config.scopedTokensFile ? readSecureTextFile(config.scopedTokensFile) : null);
+  return raw !== null ? parseScopedTokensYaml(raw) : null;
 }
 
 function tryAuthenticateScopedFile(
@@ -216,16 +297,12 @@ function tryAuthenticateScopedFile(
   config: HttpAuthConfig,
   defaultProfile: ToolsetProfile
 ): ScopedPrincipal | null {
-  const raw = resolveScopedRaw(config);
-  if (raw === null) {
+  const entries = resolveScopedEntries(config);
+  if (entries === null) {
     return null;
   }
-  const parsed = ScopedTokensFileSchema.safeParse(parseYaml(raw));
-  if (!parsed.success) {
-    throw new NpmConfigError('Invalid scoped RBAC tokens YAML file.');
-  }
   const env = config.env ?? process.env;
-  const matched = parsed.data.tokens.find((entry) => isMatchingScopedEntry(token, entry, env));
+  const matched = entries.find((entry) => isMatchingScopedEntry(token, entry, env));
   return matched ? toScopedPrincipal(matched, defaultProfile) : null;
 }
 

@@ -4,7 +4,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NpmSecurityError } from '../security/errors.js';
+import { NpmTransportError } from '../security/errors.js';
 import {
   NPM_DOCS_ORIGIN,
   NPM_SITEMAP_URL,
@@ -30,12 +30,14 @@ export interface NpmDocEntry {
 export interface DocsGroundingDeps {
   readonly fetchFn?: typeof fetch;
   readonly dnsLookupFn?: DnsLookupAllFn;
-  readonly localSchemaFetcher?: () => Promise<unknown>;
+  readonly localSchemaFetcher?: (instanceId?: string) => Promise<unknown>;
   readonly nowMs?: () => number;
 }
 
 export const DOCS_INDEX_TTL_MS = 24 * 60 * 60 * 1000;
 export const DOCS_NEGATIVE_TTL_MS = 5 * 60 * 1000;
+
+const VALID_HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options']);
 
 export const OFFLINE_NPM_DOCS_INDEX: readonly NpmDocEntry[] = Object.freeze([
   {
@@ -340,7 +342,7 @@ function extractFirstTag(tags: unknown): string {
 }
 
 function toApiMethodEntry(apiPath: string, verb: string, spec: unknown): NpmDocEntry | null {
-  if (!spec || typeof spec !== 'object') {
+  if (!VALID_HTTP_METHODS.has(verb.toLowerCase()) || !spec || typeof spec !== 'object') {
     return null;
   }
   const obj = spec as { summary?: unknown; tags?: unknown };
@@ -380,11 +382,12 @@ function parseLocalOpenApiEntries(rawSchema: unknown): NpmDocEntry[] {
 }
 
 async function loadApiIndex(
-  deps: DocsGroundingDeps
+  deps: DocsGroundingDeps,
+  instanceId?: string
 ): Promise<{ readonly source: DocSource; readonly items: readonly NpmDocEntry[] }> {
   if (deps.localSchemaFetcher) {
     try {
-      const localEntries = parseLocalOpenApiEntries(await deps.localSchemaFetcher());
+      const localEntries = parseLocalOpenApiEntries(await deps.localSchemaFetcher(instanceId));
       if (localEntries.length > 0) {
         return { source: 'local_node', items: localEntries };
       }
@@ -395,25 +398,53 @@ async function loadApiIndex(
   return { source: 'offline_fallback', items: loadPinnedApiEntries() };
 }
 
+type DocsSearchKind = 'all' | 'guide' | 'api';
+
 async function gatherSearchPool(
   cache: DocsIndexCache,
-  kind: 'all' | 'guide' | 'api',
-  offline: boolean,
+  opts: {
+    readonly kind: DocsSearchKind;
+    readonly offline: boolean;
+    readonly instanceId?: string;
+  },
   deps: DocsGroundingDeps
-): Promise<{ readonly source: DocSource; readonly items: NpmDocEntry[] }> {
-  if (kind === 'guide') {
-    const guides = await loadGuideIndex(cache, offline, deps);
+): Promise<{
+  readonly source: DocSource;
+  readonly apiSource?: DocSource;
+  readonly items: NpmDocEntry[];
+}> {
+  if (opts.kind === 'guide') {
+    const guides = await loadGuideIndex(cache, opts.offline, deps);
     return { source: guides.source, items: [...guides.items] };
   }
-  if (kind === 'api') {
-    const api = await loadApiIndex(deps);
+  if (opts.kind === 'api') {
+    const api = await loadApiIndex(deps, opts.instanceId);
     return { source: api.source, items: [...api.items] };
   }
   const [guides, api] = await Promise.all([
-    loadGuideIndex(cache, offline, deps),
-    loadApiIndex(deps),
+    loadGuideIndex(cache, opts.offline, deps),
+    loadApiIndex(deps, opts.instanceId),
   ]);
-  return { source: guides.source, items: [...guides.items, ...api.items] };
+  return { source: guides.source, apiSource: api.source, items: [...guides.items, ...api.items] };
+}
+
+function clampSearchLimit(raw: number | undefined): number {
+  return Math.min(Math.max(1, raw ?? 5), 10);
+}
+
+function buildSearchPoolOptions(
+  params: { readonly offline?: boolean; readonly instance?: string },
+  kind: DocsSearchKind
+): {
+  readonly kind: DocsSearchKind;
+  readonly offline: boolean;
+  readonly instanceId?: string;
+} {
+  return {
+    kind,
+    offline: params.offline === true,
+    ...(params.instance ? { instanceId: params.instance } : {}),
+  };
 }
 
 export async function searchNpmDocs(
@@ -421,20 +452,26 @@ export async function searchNpmDocs(
   params: {
     readonly query: string;
     readonly category?: string;
-    readonly kind?: 'all' | 'guide' | 'api';
+    readonly kind?: DocsSearchKind;
     readonly max_results?: number;
     readonly offline?: boolean;
+    readonly instance?: string;
   },
   deps: DocsGroundingDeps = {}
 ): Promise<Record<string, unknown>> {
   const kind = params.kind ?? 'all';
-  const maxResults = Math.min(Math.max(1, params.max_results ?? 5), 10);
-  const gathered = await gatherSearchPool(cache, kind, params.offline === true, deps);
-  const results = rankDocEntries(gathered.items, params.query, params.category, maxResults);
+  const gathered = await gatherSearchPool(cache, buildSearchPoolOptions(params, kind), deps);
+  const results = rankDocEntries(
+    gathered.items,
+    params.query,
+    params.category,
+    clampSearchLimit(params.max_results)
+  );
   return {
     query: params.query.trim(),
     kind,
     source: gathered.source,
+    ...(gathered.apiSource ? { api_source: gathered.apiSource } : {}),
     total_returned: results.length,
     results,
   };
@@ -456,6 +493,18 @@ function stripPairedBlock(text: string, tagName: string): string {
     }
     out = `${out.slice(0, start)} ${out.slice(end + closeToken.length)}`;
   }
+}
+
+function stripLeadingComments(raw: string): string {
+  let out = raw.trimStart();
+  while (out.startsWith('<!--')) {
+    const end = out.indexOf('-->');
+    if (end === -1) {
+      return out;
+    }
+    out = out.slice(end + 3).trimStart();
+  }
+  return out;
 }
 
 function isolateMainSection(html: string): string {
@@ -492,12 +541,20 @@ function decodeHtmlEntities(text: string): string {
     .replaceAll('&gt;', '>')
     .replaceAll('&quot;', '"')
     .replaceAll('&#39;', "'")
+    .replaceAll('&#x27;', "'")
+    .replaceAll('&#34;', '"')
+    .replaceAll('&#x2f;', '/')
+    .replaceAll('&#x2F;', '/')
     .replaceAll('\u200b', '');
 }
 
+function looksLikeHtml(rawBody: string): boolean {
+  const head = stripLeadingComments(rawBody).slice(0, 128).toLowerCase();
+  return head.startsWith('<!doctype html') || head.startsWith('<html') || head.includes('<main');
+}
+
 export function extractReadableDocText(rawBody: string): string {
-  const head = rawBody.trimStart().slice(0, 64).toLowerCase();
-  if (!head.startsWith('<!doctype html') && !head.startsWith('<html') && !head.includes('<main')) {
+  if (!looksLikeHtml(rawBody)) {
     return rawBody;
   }
   let cleaned = isolateMainSection(rawBody);
@@ -569,9 +626,10 @@ export async function getNpmDocTopic(
     ...buildFetchDeps(deps),
   });
   if (res.status !== 200) {
-    throw new NpmSecurityError(
+    throw new NpmTransportError(
       `Official Nginx Proxy Manager docs returned HTTP ${res.status} for ${url.toString()}.`,
-      'DOCS_FETCH_FAILED'
+      'DOCS_FETCH_FAILED',
+      res.status
     );
   }
   return formatDocExcerpt(url.toString(), res.body, maxChars);

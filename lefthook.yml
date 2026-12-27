@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Tecno Consultores
+# QA-11X Enterprise Git Hooks (Rule Zero Non-Root Docker)
+
+pre-commit:
+  parallel: false
+  commands:
+    secret-scan:
+      run: bash ./scripts/verificar-secretos.sh
+    qa-lint:
+      glob: '*.{ts,mjs}'
+      run: ./scripts/qa.sh lint
+    qa-format:
+      glob: '*.{ts,mjs,json,yml,yaml}'
+      run: ./scripts/qa.sh format
+
+pre-push:
+  parallel: false
+  commands:
+    qa-gate:
+      run: ./scripts/qa.sh all

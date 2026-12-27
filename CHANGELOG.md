@@ -7,6 +7,25 @@ All notable changes to `@sinfallas/mcp-nginx-proxy-manager` are documented in th
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
+### Breaking Changes
+- **Async-Only CLI Lifecycle (`SPEC-V120`, `REQ-037`):** Removed legacy synchronous `runCli` and `runUpgradeCommand`; `runCliAsync` is now the single canonical CLI entrypoint. Re-exported `cli/updateCheck` and `cli/upgrade` from `src/index.ts`.
+- **Real Offline Snapshot Compliance Export (`REQ-037`):** Replaced synthetic `export-compliance --offline-baseline` with `export-compliance --from-snapshot <path>` auditing real `chmod 0600` saved JSON fleet snapshots offline.
+- **Strict `NPM_OUTPUT_DIR` Confinement (`REQ-031`):** All MCP local file I/O (`npm_diff_config` in both `save_golden` and `diff` modes, `npm_export_compliance_sarif`, and `npm_download_certificate`) is now strictly confined inside `NPM_OUTPUT_DIR` (fail-closed if unset) with atomic `O_NOFOLLOW` `0600` writes.
+- **Least-Privilege Static Bearer Default (`REQ-033`):** `MCP_HTTP_TOKEN` now defaults to `viewer` / `sre-ro` (read-only, without `npm:audit` or `npm:mutate`). Opt in explicitly via `MCP_HTTP_STATIC_ROLE` (`viewer|secops|operator|admin`) and `MCP_HTTP_STATIC_PROFILE` (`sre-ro|proxy-ops|tls-ops|full`).
+
+### Security
+- **Real Pre-HTTP-Byte TLS TOFU & Full IPv6 SSRF Hardening (`REQ-030`):** Implemented real `undici` custom `connect` SHA-256 leaf fingerprint verification (`maxCachedSessions: 0`, CA + pin combinable) prior to any HTTP bytes; closed hex-mapped (`::ffff:7f00:1`), expanded (`0:0:...:1`), NAT64, and RFC 5737 IPv6/IPv4 bypasses; added pinned DNS `Agent` (`createPinnedDnsAgent`) against DNS rebinding and redirect body cancellation; blocked link-local/cloud metadata (`169.254.0.0/16`, `fe80::/10`) in `npm_verify_tls_deployment` while enforcing explicit socket + wall-clock timeouts.
+- **Complete `S1` & Non-Overridable `S7` (`REQ-032`):** Renamed `NPM_ALLOW_SELF_MUTATION` to `NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE` (accepting `NPM_ALLOW_SELF_MUTATION` with a deprecation warning on stderr); enforced `S1` across creates, live+incoming updates, `npm_enable_host`, and streams targeting the NPM host; hardened `S7` to fail closed if `GET /users/{id}` lacks `email` and strictly validated `user_id` (`positive int | "me"` without control characters).
+- **TOCTOU-Free `0600` File Guard & Ed25519 Key Check (`REQ-031`):** Switched `readSecureTextFile` to `open(O_RDONLY | O_NOFOLLOW)` + `fstat(fd)`, rejected non-Ed25519 public keys in `npm_diff_config`, added `NPM_BASELINE_PUBKEY_PATH` fallback, and expanded `redactor.ts` (`Basic` headers + 25+ sensitive keys).
+- **`npm:audit` HTTP Scope & Startup Fail-Closed Validation (`REQ-033`, `REQ-034`):** Enforced `npm:audit` scope on `/metrics`, `npm_audit_security`, `npm_check_cves`, `npm_diff_config`, `npm_export_compliance_sarif`, and `npm_list_audit_log`; eagerly validated RBAC YAML & JWT PEM keys at HTTP startup (`prepareHttpAuthConfig`) and wired `NPM_PLAN_SIGNING_SECRET` (`>= 32` chars).
+
+### Added
+- **Shared HTTP Runtime State & Real MCP Elicitation (`REQ-034`, `REQ-035`):** Shared `HybridSafeModePlanner`, `DocsIndexCache`, `NpmClient` map (with `close()`), and lazy `60s` TTL (`MCP_HTTP_CERT_METRICS_TTL_MS`) single-flight fail-soft `npm_certificate_expiry_timestamp_seconds` collector across HTTP requests; added TTL eviction on planner and sliding-window rate limiter; enforced JSON-RPC batch rate-limit costs and `resource`/`targetId` audit fields; verified `snapshotSha256` drift at `apply`, prohibited `disable` on `/nginx/certificates` and `/nginx/access-lists`, sanitized rollback `POST` payloads, and integrated real MCP `server.server.elicitInput(...)`.
+- **NPM v2.17.1 & NIST NVD v2.0 Parity (`REQ-036`):** Added `?expand=items,clients` on access-list reads/audits, new `NPM-SEC-021` (`HIGH`, open `allow all` / `0.0.0.0/0` / `::/0` rules, raising total checks to `21`), binary ZIP `getBinary()` certificate export, partial `npm_upsert_*` updates via `updateResourceMerged`, real NVD v2.0 CVSS v4.0/v3.1/v3.0/v2 severity + English description + version-aware CPE range filtering, async streaming `O_NOFOLLOW` `nginxLogReader`, and HTTP-verb-only OpenAPI parser + leading HTML comment stripping in `docsGrounding`.
+- **Real-World Offline Integration, BATS, Docker Smoke & Expanded Stryker (`REQ-038..REQ-041`):** Added `tests/integration/realWorld.test.ts` (real `.bin` symlink CLI, `StdioClientTransport` subprocess, local `https.createServer` CA/TOFU TLS, `tls.createServer` + TCP blackhole timeout, slow HTTP `AbortSignal.timeout`, multi-request `StreamableHTTPClientTransport`, Trimodal L13 fixtures), `tests/bats/scripts.bats` (`make qa-bats` with ShellCheck + BATS), `make qa-docker-smoke` (`Dockerfile` build + UID `10001` + live `/healthz` `HEALTHCHECK` + 401/403 + `SIGTERM`), expanded `stryker.config.json` to 20 critical security/policy modules (`MSI >= 80%`), hardened OOB `docker-compose.yml` + `config/npm-fleet.sample.yaml`, `lefthook.yml`, `.agents/boundaries.json`, and `scripts/actualizar-grafos-graphify.sh`.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added

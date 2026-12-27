@@ -17,14 +17,30 @@ export const SENSITIVE_KEYS: ReadonlySet<string> = new Set([
   'jwt',
   'passphrase',
   'hash',
+  'authorization',
+  'cookie',
+  'set-cookie',
+  'cf_access_client_secret',
+  'totp_secret',
+  'api_key',
+  'apikey',
+  'access_token',
+  'refresh_token',
+  'client_secret',
+  'signing_secret',
+  'npm_password',
 ]);
 
 const PEM_BLOCK_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
-const BEARER_RE = /\b(Bearer)\s+[a-z0-9._~+/=-]{8,}/gi;
+const BEARER_RE = /\b(Bearer)\s+[a-z0-9._~+/=-]{4,}/gi;
+const BASIC_AUTH_RE = /\b(Basic)\s+[a-z0-9+/=]{4,}/gi;
 
 function scrubString(input: string): string {
-  return input.replace(PEM_BLOCK_RE, REDACTED).replace(BEARER_RE, `$1 ${REDACTED}`);
+  return input
+    .replace(PEM_BLOCK_RE, REDACTED)
+    .replace(BEARER_RE, `$1 ${REDACTED}`)
+    .replace(BASIC_AUTH_RE, `$1 ${REDACTED}`);
 }
 
 function isPlainObject(value: object): value is Record<string, unknown> {

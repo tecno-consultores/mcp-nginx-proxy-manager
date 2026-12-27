@@ -4,7 +4,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { NpmSecurityError } from '../security/errors.js';
-import { readSecureTextFile } from '../security/fileGuard.js';
+import { readSecureTextFile, writeAtomicFile0600 } from '../security/fileGuard.js';
 import { redactOutbound } from '../security/redactor.js';
 
 export interface ConfigDriftEntry {
@@ -66,11 +66,9 @@ export function saveGoldenSnapshot0600(
 ): { readonly filePath: string; readonly sha256Path: string; readonly sha256: string } {
   const canonical = canonicalizeNpmSnapshot(rawSnapshot);
   const sha256 = computeSha256Hex(canonical);
-  fs.writeFileSync(filePath, canonical, { mode: 0o600 });
-  fs.chmodSync(filePath, 0o600);
+  writeAtomicFile0600(filePath, canonical);
   const sha256Path = `${filePath}.sha256`;
-  fs.writeFileSync(sha256Path, `${sha256}\n`, { mode: 0o600 });
-  fs.chmodSync(sha256Path, 0o600);
+  writeAtomicFile0600(sha256Path, `${sha256}\n`);
   return { filePath, sha256Path, sha256 };
 }
 
@@ -102,6 +100,23 @@ function verifyBaselineIntegrity(
   }
 }
 
+function loadEd25519PublicKey(keyPath: string): crypto.KeyObject {
+  const pubPem = readSecureTextFile(keyPath);
+  let key: crypto.KeyObject;
+  try {
+    key = crypto.createPublicKey(pubPem);
+  } catch {
+    throw new NpmSecurityError('Invalid Ed25519 public key PEM.', 'INVALID_ED25519_KEY');
+  }
+  if (key.asymmetricKeyType !== 'ed25519') {
+    throw new NpmSecurityError(
+      `Expected Ed25519 public key, got "${key.asymmetricKeyType ?? 'unknown'}".`,
+      'INVALID_ED25519_KEY'
+    );
+  }
+  return key;
+}
+
 function verifyOptionalEd25519(baselineText: string, options: ConfigDiffOptions): boolean {
   if (!options.ed25519PublicKeyPath) {
     return false;
@@ -113,12 +128,12 @@ function verifyOptionalEd25519(baselineText: string, options: ConfigDiffOptions)
       'SIGNATURE_MISSING'
     );
   }
-  const pubPem = readSecureTextFile(options.ed25519PublicKeyPath);
+  const key = loadEd25519PublicKey(options.ed25519PublicKeyPath);
   const sigB64 = readSecureTextFile(sigPath).trim();
   const valid = crypto.verify(
     null,
     Buffer.from(baselineText, 'utf8'),
-    pubPem,
+    key,
     Buffer.from(sigB64, 'base64')
   );
   if (!valid) {
@@ -132,6 +147,21 @@ function verifyOptionalEd25519(baselineText: string, options: ConfigDiffOptions)
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function parseBaselineJson(baselineText: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(baselineText);
+    if (isPlainRecord(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Fall through to integrity error
+  }
+  throw new NpmSecurityError(
+    'Golden baseline file is not valid JSON.',
+    'BASELINE_INTEGRITY_FAILED'
+  );
 }
 
 function diffRecords(
@@ -196,7 +226,7 @@ export function diffNpmConfig(
   const liveSha256 = computeSha256Hex(liveCanonical);
   const changes: ConfigDriftEntry[] = [];
   if (baselineSha256 !== liveSha256) {
-    const baseParsed = JSON.parse(baselineText) as Record<string, unknown>;
+    const baseParsed = parseBaselineJson(baselineText);
     const liveParsed = JSON.parse(liveCanonical) as Record<string, unknown>;
     diffRecords(baseParsed, liveParsed, '', changes);
   }

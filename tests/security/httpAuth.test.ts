@@ -22,10 +22,21 @@ import {
 import {
   assertHttpAuthConfigured,
   authenticateHttpRequest,
+  prepareHttpAuthConfig,
   type HttpAuthConfig,
 } from '../../src/security/rbac.js';
 
 const tempDirs: string[] = [];
+const TEST_EC = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const TEST_EC_PUB_PEM = TEST_EC.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+const TEST_RSA = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_RSA_PUB_PEM = TEST_RSA.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+const TEST_WEAK_EC = crypto.generateKeyPairSync('ec', { namedCurve: 'secp384r1' });
+const TEST_WEAK_EC_PUB_PEM = TEST_WEAK_EC.publicKey
+  .export({ type: 'spki', format: 'pem' })
+  .toString();
+// eslint-disable-next-line sonarjs/no-weak-keys
+const TEST_WEAK_RSA = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });
 
 function makeTempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-npm-http-auth-'));
@@ -55,8 +66,8 @@ function signJwt(
   return `${input}.${sig.toString('base64url')}`;
 }
 
-describe('REQ-021, REQ-022 & REQ-023: IP CIDR, Asymmetric JWT, RBAC 0600, Rate Limiter & NDJSON Audit', () => {
-  it('REQ-022 evaluates IPv4/IPv6 CIDR matching and private/local IP checks accurately', () => {
+describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Limiter Eviction & NDJSON Audit', () => {
+  it('REQ-022 & REQ-030 evaluates IPv4/IPv6 CIDR matching and private/local IP checks accurately', () => {
     expect(isLocalOrPrivateIp('127.0.0.1')).toBe(true);
     expect(isLocalOrPrivateIp(' [::1] ')).toBe(true);
     expect(isLocalOrPrivateIp('10.20.30.40')).toBe(true);
@@ -68,6 +79,7 @@ describe('REQ-021, REQ-022 & REQ-023: IP CIDR, Asymmetric JWT, RBAC 0600, Rate L
     expect(isIpInCidr('127.0.0.1', '127.0.0.1')).toBe(true);
     expect(isIpInCidr('127.0.0.1', '0.0.0.0/0')).toBe(true);
     expect(isIpInCidr('::ffff:10.0.0.5', '10.0.0.0/8')).toBe(true);
+    expect(isIpInCidr('::ffff:0a00:0005', '10.0.0.0/8')).toBe(true);
     expect(isIpInCidr('::1', '::1/128')).toBe(true);
     expect(isIpInCidr('::1', '::1')).toBe(true);
     expect(isIpInCidr('fd12:3456::1', 'fc00::/7')).toBe(true);
@@ -86,17 +98,16 @@ describe('REQ-021, REQ-022 & REQ-023: IP CIDR, Asymmetric JWT, RBAC 0600, Rate L
     expect(isIpInCidr('::1', '::1/-1')).toBe(false);
     expect(isIpInCidr('invalid', '10.0.0.0/8')).toBe(false);
     expect(isIpInCidr('invalid', 'invalid')).toBe(false);
+    expect(isIpInCidr('2001::db8::1', '2001::/16')).toBe(false);
   });
 
   it('REQ-021 verifies ES256 and RS256 PEM JWTs and rejects alg:none, HS256, weak keys, and bad claims', () => {
-    const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-    const ecPubPem = ec.publicKey.export({ type: 'spki', format: 'pem' }).toString();
-    const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
-    const rsaPubPem = rsa.publicKey.export({ type: 'spki', format: 'pem' }).toString();
-    const weakEc = crypto.generateKeyPairSync('ec', { namedCurve: 'secp384r1' });
-    const weakEcPubPem = weakEc.publicKey.export({ type: 'spki', format: 'pem' }).toString();
-    // eslint-disable-next-line sonarjs/no-weak-keys
-    const weakRsa = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });
+    const ec = TEST_EC;
+    const ecPubPem = TEST_EC_PUB_PEM;
+    const rsa = TEST_RSA;
+    const rsaPubPem = TEST_RSA_PUB_PEM;
+    const weakEcPubPem = TEST_WEAK_EC_PUB_PEM;
+    const weakRsa = TEST_WEAK_RSA;
 
     expect(isStrongJwtPublicKey(ec.publicKey, 'ES256')).toBe(true);
     expect(isStrongJwtPublicKey(rsa.publicKey, 'RS256')).toBe(true);
@@ -230,7 +241,7 @@ describe('REQ-021, REQ-022 & REQ-023: IP CIDR, Asymmetric JWT, RBAC 0600, Rate L
     }
   });
 
-  it('REQ-021 enforces fail-closed HTTP auth config, static Bearer >=32, 0600 RBAC YAML, and JWT RBAC', () => {
+  it('REQ-021, REQ-033 & REQ-034 enforces fail-closed prepareHttpAuthConfig, static Bearer default viewer/sre-ro, 0600 RBAC YAML & JWT', () => {
     try {
       assertHttpAuthConfigured(undefined);
       expect.unreachable();
@@ -245,7 +256,7 @@ describe('REQ-021, REQ-022 & REQ-023: IP CIDR, Asymmetric JWT, RBAC 0600, Rate L
     const strongToken = 'a'.repeat(40);
     expect(assertHttpAuthConfigured({ bearerToken: strongToken }).bearerToken).toBe(strongToken);
 
-    // Static bearer authentication
+    // Static bearer defaults to least-privilege viewer + sre-ro (NO npm:audit, NO npm:mutate)
     expect(authenticateHttpRequest(undefined, { bearerToken: strongToken })).toBeNull();
     expect(authenticateHttpRequest('Basic abc', { bearerToken: strongToken })).toBeNull();
     expect(authenticateHttpRequest('Bearer   ', { bearerToken: strongToken })).toBeNull();
@@ -256,18 +267,34 @@ describe('REQ-021, REQ-022 & REQ-023: IP CIDR, Asymmetric JWT, RBAC 0600, Rate L
       NpmSecurityError
     );
 
-    const staticP = authenticateHttpRequest(`Bearer ${strongToken}`, {
-      bearerToken: strongToken,
-      defaultRole: 'secops',
-    });
-    expect(staticP?.role).toBe('secops');
-    expect(staticP?.scopes.has('npm:audit')).toBe(true);
     const defaultRoleP = authenticateHttpRequest(`Bearer ${strongToken}`, {
       bearerToken: strongToken,
     });
     expect(defaultRoleP?.role).toBe('viewer');
+    expect(defaultRoleP?.toolsetProfile).toBe('sre-ro');
+    expect(defaultRoleP?.scopes.has('npm:read')).toBe(true);
+    expect(defaultRoleP?.scopes.has('npm:audit')).toBe(false);
+    expect(defaultRoleP?.scopes.has('npm:mutate')).toBe(false);
 
-    // 0600 RBAC YAML file
+    const secopsP = authenticateHttpRequest(`Bearer ${strongToken}`, {
+      bearerToken: strongToken,
+      defaultRole: 'secops',
+    });
+    expect(secopsP?.role).toBe('secops');
+    expect(secopsP?.scopes.has('npm:audit')).toBe(true);
+    expect(secopsP?.scopes.has('npm:mutate')).toBe(false);
+
+    const adminP = authenticateHttpRequest(`Bearer ${strongToken}`, {
+      bearerToken: strongToken,
+      defaultRole: 'admin',
+      defaultToolsetProfile: 'full',
+    });
+    expect(adminP?.role).toBe('admin');
+    expect(adminP?.toolsetProfile).toBe('full');
+    expect(adminP?.scopes.has('npm:audit')).toBe(true);
+    expect(adminP?.scopes.has('npm:mutate')).toBe(true);
+
+    // 0600 RBAC YAML file + prepareHttpAuthConfig fail-closed eager validation
     const dir = makeTempDir();
     const rbacPath = path.join(dir, 'rbac.yaml');
     fs.writeFileSync(
@@ -281,14 +308,13 @@ describe('REQ-021, REQ-022 & REQ-023: IP CIDR, Asymmetric JWT, RBAC 0600, Rate L
       ].join('\n'),
       { mode: 0o600 }
     );
-    expect(assertHttpAuthConfigured({ scopedTokensFile: rbacPath }).scopedTokensFile).toBe(
-      rbacPath
-    );
     const opToken = 'z'.repeat(40);
-    const rbacP = authenticateHttpRequest(`Bearer ${opToken}`, {
+    const preparedRbac = prepareHttpAuthConfig({
       scopedTokensFile: rbacPath,
       env: { CI_OP_TOKEN: opToken },
     });
+    expect(preparedRbac.preloadedScopedTokens?.[0]?.principal_id).toBe('ci-operator');
+    const rbacP = authenticateHttpRequest(`Bearer ${opToken}`, preparedRbac);
     expect(rbacP?.principalId).toBe('ci-operator');
     expect(rbacP?.scopes.has('npm:mutate')).toBe(true);
     expect(rbacP?.toolsetProfile).toBe('full');
@@ -296,24 +322,38 @@ describe('REQ-021, REQ-022 & REQ-023: IP CIDR, Asymmetric JWT, RBAC 0600, Rate L
       authenticateHttpRequest(`Bearer ${'m'.repeat(40)}`, { scopedTokensFile: rbacPath })
     ).toBeNull();
 
-    // Invalid RBAC YAML throws NpmConfigError
-    expect(() =>
-      authenticateHttpRequest(`Bearer ${opToken}`, { preloadedScopedTokensRaw: 'tokens: []' })
-    ).toThrow(NpmConfigError);
+    // Corrupt RBAC YAML fails closed at prepareHttpAuthConfig startup
+    const badRbacPath = path.join(dir, 'bad-rbac.yaml');
+    fs.writeFileSync(badRbacPath, 'tokens: []\n', { mode: 0o600 });
+    expect(() => prepareHttpAuthConfig({ scopedTokensFile: badRbacPath })).toThrow(NpmConfigError);
 
-    // JWT RBAC via 0600 PEM file (valid + valid profile + preloaded PEM + invalid role + unknown scopes)
-    const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-    const ecPubPemStr = ec.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    // JWT RBAC via 0600 PEM file + weak key rejected eagerly at startup
+    const ec = TEST_EC;
+    const ecPubPemStr = TEST_EC_PUB_PEM;
     const pemPath = path.join(dir, 'jwt.pub.pem');
     fs.writeFileSync(pemPath, ecPubPemStr, { mode: 0o600 });
+
+    const weakPemPath = path.join(dir, 'weak.pub.pem');
+    fs.writeFileSync(weakPemPath, TEST_WEAK_EC_PUB_PEM, {
+      mode: 0o600,
+    });
+    expect(() =>
+      prepareHttpAuthConfig({
+        jwtPubkeyFile: weakPemPath,
+        jwtAlg: 'ES256',
+        jwtIssuer: 'https://idp.example.com',
+        jwtAudience: 'mcp-npm',
+      })
+    ).toThrow(NpmSecurityError);
+
     const now = 1_700_000_000;
-    const jwtCfg: HttpAuthConfig = {
+    const jwtCfg: HttpAuthConfig = prepareHttpAuthConfig({
       jwtPubkeyFile: pemPath,
       jwtIssuer: 'https://idp.example.com',
       jwtAudience: 'mcp-npm',
       nowSeconds: () => now,
-    };
-    expect(assertHttpAuthConfigured(jwtCfg).jwtPubkeyFile).toBe(pemPath);
+    });
+    expect(jwtCfg.preloadedJwtPublicKeyObj?.asymmetricKeyType).toBe('ec');
     const goodJwt = signJwt(
       { alg: 'ES256' },
       {
@@ -383,24 +423,48 @@ describe('REQ-021, REQ-022 & REQ-023: IP CIDR, Asymmetric JWT, RBAC 0600, Rate L
     expect(authenticateHttpRequest(`Bearer ${badScopeJwt}`, jwtCfg)).toBeNull();
   });
 
-  it('REQ-022 & REQ-023 enforces sliding-window read/mutation rate limits and symlink-safe 0600 NDJSON audit logs', () => {
+  it('REQ-022, REQ-023 & REQ-032 enforces batch cost sliding-window rate limits, TTL key eviction, and 0600 NDJSON audit logs', () => {
+    const defaultLimiter = new HttpSlidingWindowRateLimiter();
+    expect(defaultLimiter.allow('def', false)).toBe(true);
+    expect(defaultLimiter.getTrackedKeyCount()).toBe(1);
+
     let now = 100_000;
     const limiter = new HttpSlidingWindowRateLimiter({
-      maxReadsPerMinute: 2,
+      maxReadsPerMinute: 3,
       maxMutationsPerMinute: 2,
       windowMs: 5_000,
+      maxTrackedKeys: 2,
       nowMs: () => now,
     });
-    expect(limiter.allow('c1')).toBe(true);
-    expect(limiter.allow('c1', false)).toBe(true);
-    expect(limiter.allow('c1', false)).toBe(false);
+    expect(limiter.allow('c1', false, 0)).toBe(true); // clamped to cost=1
+    expect(limiter.allow('c1', false, 2)).toBe(true);
+    expect(limiter.allow('c1', false, 1)).toBe(false);
     expect(limiter.allow('c1', true)).toBe(true);
     expect(limiter.allow('c1', true)).toBe(true);
     expect(limiter.allow('c1', true)).toBe(false);
-    now += 4_000; // still inside 5s window (kills Math.min(1000, windowMs))
+    now += 4_999;
     expect(limiter.allow('c1', true)).toBe(false);
-    now += 1_000; // exact cutoff now === ts + windowMs expires old entries (kills ts >= cutoff)
+    now += 1;
     expect(limiter.allow('c1', true)).toBe(true);
+
+    // Exact 32-char bearer accepted; 31-char bearer rejected
+    expect(() => assertHttpAuthConfigured({ bearerToken: 'a'.repeat(31) })).toThrow(
+      NpmSecurityError
+    );
+    expect(() => assertHttpAuthConfigured({ bearerToken: 'a'.repeat(32) })).not.toThrow();
+    expect(authenticateHttpRequest('bearer   ', { bearerToken: 'a'.repeat(32) })).toBeNull();
+    expect(authenticateHttpRequest('Basic abc', { bearerToken: 'a'.repeat(32) })).toBeNull();
+    expect(
+      authenticateHttpRequest(`  bearer ${'a'.repeat(32)}  `, { bearerToken: 'a'.repeat(32) })
+        ?.principalId
+    ).toBe('static-bearer');
+
+    // TTL sweep evicts stale keys to bound memory
+    expect(limiter.allow('stale-client', false)).toBe(true);
+    expect(limiter.getTrackedKeyCount()).toBeGreaterThanOrEqual(2);
+    now += 10_000;
+    expect(limiter.allow('fresh-client', false)).toBe(true);
+    expect(limiter.getTrackedKeyCount()).toBe(1);
 
     const dir = makeTempDir();
     const auditFile = path.join(dir, 'logs', 'audit.ndjson');
@@ -413,14 +477,17 @@ describe('REQ-021, REQ-022 & REQ-023: IP CIDR, Asymmetric JWT, RBAC 0600, Rate L
       clientIp: '127.0.0.1',
       principalId: 'ops',
       tool: 'npm_list_instances',
+      resource: '/nginx/proxy-hosts',
+      targetId: 1,
       durationMs: 4.2,
-      error: 'Bearer supersecrettoken12345',
+      error: 'Bearer supersecrettoken12345 Basic dXNlcjpwYXNz',
     });
     expect(fs.statSync(auditFile).mode & 0o777).toBe(0o600);
     const written = fs.readFileSync(auditFile, 'utf8');
     expect(written.endsWith('\n')).toBe(true);
     expect(written).toContain('[REDACTED]');
     expect(written).not.toContain('supersecrettoken12345');
+    expect(written).not.toContain('dXNlcjpwYXNz');
 
     // Symlink target blocked by O_NOFOLLOW
     const target = path.join(dir, 'real.ndjson');

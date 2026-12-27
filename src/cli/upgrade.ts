@@ -4,6 +4,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { parseBoolEnv } from '../config/inventory.js';
 import { EXIT_CONFIG, EXIT_OK, NpmSecurityError } from '../security/errors.js';
 import type { DnsLookupAllFn } from '../security/ssrfGuard.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from '../version.js';
@@ -56,8 +57,11 @@ interface ParsedUpgradeArgs {
 }
 
 function isOfflineEnv(env: Readonly<Record<string, string | undefined>>): boolean {
-  const raw = env.NPM_OFFLINE?.trim().toLowerCase();
-  return raw === 'true' || raw === '1';
+  try {
+    return parseBoolEnv(env.NPM_OFFLINE, false);
+  } catch {
+    return false;
+  }
 }
 
 function applyUpgradeBoolFlag(flag: string, state: ParsedUpgradeArgs): boolean {
@@ -89,20 +93,27 @@ function applyUpgradeBoolFlag(flag: string, state: ParsedUpgradeArgs): boolean {
   return true;
 }
 
+function requireDirValue(val: string | undefined): string {
+  if (!val || val.startsWith('-')) {
+    throw new Error('Missing value for "--dir <path>".');
+  }
+  return val;
+}
+
 function consumeDirFlag(
   args: readonly string[],
   index: number,
   state: ParsedUpgradeArgs
 ): number | null {
   const flag = args[index] ?? '';
+  if (flag.startsWith('--dir=')) {
+    state.dir = requireDirValue(flag.slice('--dir='.length));
+    return 0;
+  }
   if (flag !== '--dir') {
     return null;
   }
-  const value = args[index + 1];
-  if (!value || value.startsWith('-')) {
-    throw new Error('Missing value for "--dir <path>".');
-  }
-  state.dir = value;
+  state.dir = requireDirValue(args[index + 1]);
   return 1;
 }
 
@@ -192,6 +203,20 @@ function resolveNpxRoot(homeDir: string, customCache?: string): string {
   return trimmed ? path.join(trimmed, '_npx') : path.join(homeDir, '.npm', '_npx');
 }
 
+function assertBoundaryNotSymlink(boundary: string): void {
+  const resolved = path.resolve(boundary);
+  const parent = path.dirname(resolved);
+  if (fs.existsSync(parent) && fs.lstatSync(parent).isSymbolicLink()) {
+    throw new NpmSecurityError(
+      `Refusing symlink parent for npx cache root: ${parent}`,
+      'SYMLINK_BLOCKED'
+    );
+  }
+  if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink()) {
+    throw new NpmSecurityError(`Refusing symlink npx cache root: ${resolved}`, 'SYMLINK_BLOCKED');
+  }
+}
+
 function collectTargetsForHashDir(npxRoot: string, hashDirName: string, targets: string[]): void {
   const hashDirPath = path.join(npxRoot, hashDirName);
   const pkgDir = path.join(hashDirPath, 'node_modules', ...PACKAGE_NAME.split('/'));
@@ -211,6 +236,7 @@ function collectTargetsForHashDir(npxRoot: string, hashDirName: string, targets:
 
 export function findStaleNpxCacheTargets(homeDir: string, customCache?: string): string[] {
   const npxRoot = resolveNpxRoot(homeDir, customCache);
+  assertBoundaryNotSymlink(npxRoot);
   if (!fs.existsSync(npxRoot)) {
     return [];
   }
@@ -242,6 +268,7 @@ function assertSegmentsNoSymlink(
 }
 
 export function assertSafePruneTarget(boundary: string, targetPath: string): void {
+  assertBoundaryNotSymlink(boundary);
   const resolvedBoundary = path.resolve(boundary);
   const resolvedTarget = path.resolve(targetPath);
   const rel = path.relative(resolvedBoundary, resolvedTarget);

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Tecno Consultores
 
 import { describe, expect, it } from 'vitest';
-import { NpmSecurityError } from '../../src/security/errors.js';
+import { NpmTransportError } from '../../src/security/errors.js';
 import {
   DOCS_INDEX_TTL_MS,
   DOCS_NEGATIVE_TTL_MS,
@@ -17,7 +17,7 @@ import {
 
 const PUBLIC_DNS = async () => [{ address: '104.21.10.5' }];
 
-describe('REQ-013: Official nginxproxymanager.com & OpenAPI Docs Grounding', () => {
+describe('REQ-013 & REQ-038: Official nginxproxymanager.com & OpenAPI Docs Grounding', () => {
   it('REQ-013 parses sitemap, caches 24h positive / 5m negative cooldown, and supports in-flight coalescing', async () => {
     const sitemap = `<urlset><url><loc>https://nginxproxymanager.com/</loc></url><url><loc>https://nginxproxymanager.com/guide/</loc></url><url><loc>https://nginxproxymanager.com/new-page/</loc></url><url><loc>https://evil.com/x</loc></url><loc>unclosed`;
     expect(parseSitemapUrls(sitemap)).toEqual([
@@ -48,7 +48,6 @@ describe('REQ-013: Official nginxproxymanager.com & OpenAPI Docs Grounding', () 
     expect(first.source).toBe('live');
     expect((coalesced.results as unknown[]).length).toBeGreaterThan(0);
 
-    // Exact title & prefix title ranking + positive cache hit within 24h
     const exactMatch = await searchNpmDocs(
       cache,
       { query: 'NPM Auth Gateway', kind: 'guide' },
@@ -63,7 +62,6 @@ describe('REQ-013: Official nginxproxymanager.com & OpenAPI Docs Grounding', () 
     expect(prefixMatch.source).toBe('cache');
     expect(fetches).toBe(1);
 
-    // Expire cache and trigger HTTP 503 failure -> negative cooldown 5m
     now += DOCS_INDEX_TTL_MS + 1;
     expect(cache.get(now)).toBeNull();
     const failingDeps = {
@@ -76,7 +74,6 @@ describe('REQ-013: Official nginxproxymanager.com & OpenAPI Docs Grounding', () 
     expect(cache.isInNegativeCooldown(now)).toBe(true);
     expect(cache.isInNegativeCooldown(now + DOCS_NEGATIVE_TTL_MS + 1)).toBe(false);
 
-    // Network throw path after cooldown expires
     now += DOCS_NEGATIVE_TTL_MS + 1;
     const throwFallback = await searchNpmDocs(
       cache,
@@ -92,7 +89,7 @@ describe('REQ-013: Official nginxproxymanager.com & OpenAPI Docs Grounding', () 
     expect(throwFallback.source).toBe('offline_fallback');
   });
 
-  it('REQ-013 supports local /api/schema grounding (edge cases) and air-gap offline fallback', async () => {
+  it('REQ-013 & REQ-036 ignores non-HTTP OpenAPI keys (parameters/servers) and supports air-gap fallback', async () => {
     const cache = new DocsIndexCache();
     const localRes = await searchNpmDocs(
       cache,
@@ -101,6 +98,9 @@ describe('REQ-013: Official nginxproxymanager.com & OpenAPI Docs Grounding', () 
         localSchemaFetcher: async () => ({
           paths: {
             '/nginx/proxy-hosts': {
+              parameters: [{ name: 'expand', in: 'query' }],
+              servers: [{ url: 'http://localhost' }],
+              summary: 'Path-level summary',
               get: { summary: 'List proxy hosts', tags: ['proxy-hosts'] },
               post: {},
               bad: null,
@@ -111,9 +111,11 @@ describe('REQ-013: Official nginxproxymanager.com & OpenAPI Docs Grounding', () 
       }
     );
     expect(localRes.source).toBe('local_node');
-    expect((localRes.results as unknown[]).length).toBeGreaterThanOrEqual(1);
+    const titles = (localRes.results as { title: string }[]).map((r) => r.title);
+    expect(titles.some((t) => t.startsWith('GET '))).toBe(true);
+    expect(titles.some((t) => t.startsWith('PARAMETERS '))).toBe(false);
+    expect(titles.some((t) => t.startsWith('SERVERS '))).toBe(false);
 
-    // Invalid schema shapes fall back cleanly to pinned schema
     for (const badSchema of [null, {}, { paths: 'invalid' }]) {
       const fb = await searchNpmDocs(
         cache,
@@ -139,11 +141,12 @@ describe('REQ-013: Official nginxproxymanager.com & OpenAPI Docs Grounding', () 
     expect(String(apiTopic.content)).toContain('/logs/tail');
   });
 
-  it('REQ-013 extracts clean plain text from VitePress HTML, edge HTML, truncates, and enforces offline/HTTP errors', async () => {
-    const html = `<!doctype html><html><head><title>X</title><style>a{}</style></head><body><nav>Nav</nav><main><h1>Advanced Configuration\u200b</h1><p>Use Docker &amp; Secrets</p><script>alert(1)</script></main><aside>Side</aside></body></html>`;
+  it('REQ-013 & REQ-036 strips leading HTML comments, extracts clean VitePress text, and throws NpmTransportError on HTTP 404', async () => {
+    const html = `<!-- leading build comment --><!doctype html><html><head><title>X</title><style>a{}</style></head><body><nav>Nav</nav><main><h1>Advanced Configuration\u200b</h1><p>Use Docker &amp; Secrets</p><script>alert(1)</script></main><aside>Side</aside></body></html>`;
     const text = extractReadableDocText(html);
     expect(text).toContain('Advanced Configuration');
     expect(text).toContain('Use Docker & Secrets');
+    expect(text).not.toContain('leading build comment');
     expect(text).not.toContain('alert(1)');
     expect(text).not.toContain('Nav');
     expect(extractReadableDocText('plain text')).toBe('plain text');
@@ -165,12 +168,13 @@ describe('REQ-013: Official nginxproxymanager.com & OpenAPI Docs Grounding', () 
     expect(trunc.truncated).toBe(true);
     expect(trunc.character_count).toBe(300);
 
+    // REQ-036: HTTP 404 raises NpmTransportError (status 404), NOT NpmSecurityError
     await expect(
       getNpmDocTopic(
         { doc_path_or_url: '/missing/' },
         { dnsLookupFn: PUBLIC_DNS, fetchFn: async () => new Response('no', { status: 404 }) }
       )
-    ).rejects.toThrow(NpmSecurityError);
+    ).rejects.toThrow(NpmTransportError);
 
     await expect(getNpmDocTopic({ doc_path_or_url: '/guide/', offline: true })).rejects.toThrow(
       /OFFLINE_MODE_ACTIVE/

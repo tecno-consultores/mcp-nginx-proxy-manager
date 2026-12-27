@@ -1,0 +1,124 @@
+{
+  "rules_sets": [
+    {
+      "kind": "forbidden",
+      "rules": [
+        {
+          "source": "src/security",
+          "forbidden": [
+            "src/logs",
+            "src/services",
+            "src/tools",
+            "src/resources",
+            "src/prompts",
+            "src/server",
+            "src/runtime",
+            "src/cli",
+            "src/cli.ts"
+          ]
+        },
+        {
+          "source": "src/config",
+          "forbidden": [
+            "src/client",
+            "src/logs",
+            "src/services",
+            "src/tools",
+            "src/resources",
+            "src/prompts",
+            "src/server",
+            "src/runtime",
+            "src/cli",
+            "src/cli.ts"
+          ]
+        },
+        {
+          "source": "src/client",
+          "forbidden": [
+            "src/logs",
+            "src/services",
+            "src/tools",
+            "src/resources",
+            "src/prompts",
+            "src/server",
+            "src/runtime",
+            "src/cli",
+            "src/cli.ts"
+          ]
+        },
+        {
+          "source": "src/logs",
+          "forbidden": [
+            "src/services",
+            "src/tools",
+            "src/resources",
+            "src/prompts",
+            "src/server",
+            "src/runtime",
+            "src/cli",
+            "src/cli.ts"
+          ]
+        },
+        {
+          "source": "src/services",
+          "forbidden": [
+            "src/tools",
+            "src/resources",
+            "src/prompts",
+            "src/server",
+            "src/runtime",
+            "src/cli",
+            "src/cli.ts"
+          ]
+        },
+        {
+          "source": "src/tools",
+          "forbidden": [
+            "src/runtime",
+            "src/cli",
+            "src/cli.ts"
+          ]
+        },
+        {
+          "source": "src/resources",
+          "forbidden": [
+            "src/runtime",
+            "src/cli",
+            "src/cli.ts"
+          ]
+        },
+        {
+          "source": "src/prompts",
+          "forbidden": [
+            "src/runtime",
+            "src/cli",
+            "src/cli.ts"
+          ]
+        },
+        {
+          "source": "src/server",
+          "forbidden": [
+            "src/runtime",
+            "src/cli",
+            "src/cli.ts"
+          ]
+        },
+        {
+          "source": "src/runtime",
+          "forbidden": [
+            "src/cli",
+            "src/cli.ts"
+          ]
+        },
+        {
+          "source": "src",
+          "forbidden": [
+            "scripts",
+            "architecture",
+            "tests"
+          ]
+        }
+      ]
+    }
+  ]
+}

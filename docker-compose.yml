@@ -9,13 +9,14 @@ services:
     image: mcp-nginx-proxy-manager:local
     restart: unless-stopped
     read_only: true
-    user: '10001:10001'
+    user: '${MCP_UID:-10001}:${MCP_GID:-10001}'
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /app/output:rw,noexec,nosuid,nodev,size=32m
     mem_limit: 256m
     pids_limit: 128
     ports:
@@ -23,16 +24,38 @@ services:
     environment:
       NODE_ENV: production
       HOME: /tmp
+      NPM_URL: '${NPM_URL:?Set NPM_URL (e.g. http://npm:81 or https://npm.example.com)}'
+      NPM_EMAIL: '${NPM_EMAIL:?Set NPM_EMAIL}'
+      NPM_PASSWORD: '${NPM_PASSWORD:?Set NPM_PASSWORD}'
       NPM_ALLOW_WRITES: 'false'
       NPM_ALLOW_ADVANCED_CONFIG: 'false'
       NPM_ALLOW_ACCOUNT_MUTATION: 'false'
       NPM_ALLOW_CERT_EXPORT: 'false'
+      NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE: 'false'
       NPM_TOOLSET_PROFILE: sre-ro
       NPM_APPROVAL_MODE: code-only
+      NPM_OUTPUT_DIR: /app/output
       MCP_HTTP_HOST: 0.0.0.0
       MCP_HTTP_PORT: '3000'
       MCP_HTTP_TOKEN: '${MCP_HTTP_TOKEN:?Set MCP_HTTP_TOKEN (>=32 chars)}'
-      NPM_INVENTORY_FILE: /config/npm-fleet.yaml
-    volumes:
-      - './config/npm-fleet.yaml:/config/npm-fleet.yaml:ro'
+      MCP_HTTP_ALLOWED_HOSTS: '127.0.0.1,localhost,[::1]'
+      MCP_HTTP_ALLOWED_CIDRS: '127.0.0.0/8,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16'
+      MCP_HTTP_CERT_METRICS_TTL_MS: '60000'
+      # Multi-instance fleet mode (copy config/npm-fleet.sample.yaml to config/npm-fleet.yaml,
+      # chmod 0600, and run with MCP_UID=$(id -u) MCP_GID=$(id -g)):
+      # NPM_INVENTORY_FILE: /config/npm-fleet.yaml
+    # volumes:
+    #   - './config/npm-fleet.yaml:/config/npm-fleet.yaml:ro'
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:3000/healthz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     command: ['serve', '--http', '--host', '0.0.0.0', '--port', '3000']

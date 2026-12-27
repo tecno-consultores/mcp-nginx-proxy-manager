@@ -3,6 +3,7 @@
 
 import * as dns from 'node:dns';
 import * as net from 'node:net';
+import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici';
 import { PACKAGE_VERSION } from '../version.js';
 import { NpmSecurityError, NpmTransportError } from './errors.js';
 import { isBlockedNonPublicIp } from './ipCidr.js';
@@ -21,7 +22,12 @@ const DEFAULT_MAX_BYTES = 1024 * 1024;
 const DEFAULT_USER_AGENT = `mcp-nginx-proxy-manager/${PACKAGE_VERSION}`;
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
 
-export type DnsLookupAllFn = (hostname: string) => Promise<readonly { readonly address: string }[]>;
+export interface DnsAddressRecord {
+  readonly address: string;
+  readonly family?: number;
+}
+
+export type DnsLookupAllFn = (hostname: string) => Promise<readonly DnsAddressRecord[]>;
 
 export interface ExternalFetchOptions {
   readonly timeoutMs?: number;
@@ -184,13 +190,14 @@ export function assertAllowedNpmRegistryUrl(rawUrl: string = NPM_PACKAGE_LATEST_
   return parsed;
 }
 
-async function defaultDnsLookup(
-  hostname: string
-): Promise<readonly { readonly address: string }[]> {
+async function defaultDnsLookup(hostname: string): Promise<readonly DnsAddressRecord[]> {
   return dns.promises.lookup(hostname, { all: true });
 }
 
-async function assertPublicDns(hostname: string, lookupFn: DnsLookupAllFn): Promise<void> {
+async function resolvePublicDns(
+  hostname: string,
+  lookupFn: DnsLookupAllFn
+): Promise<readonly DnsAddressRecord[]> {
   const records = await lookupFn(hostname);
   if (records.length === 0) {
     throw new NpmSecurityError(`DNS returned no records for '${hostname}'.`, 'SSRF_BLOCKED');
@@ -201,6 +208,30 @@ async function assertPublicDns(hostname: string, lookupFn: DnsLookupAllFn): Prom
       'SSRF_BLOCKED'
     );
   }
+  return records;
+}
+
+function toLookupEntries(records: readonly DnsAddressRecord[]): dns.LookupAddress[] {
+  return records.map((r) => ({
+    address: r.address,
+    family: r.family ?? (net.isIPv6(r.address) ? 6 : 4),
+  }));
+}
+
+export function createPinnedDnsAgent(records: readonly DnsAddressRecord[]): Dispatcher {
+  const entries = toLookupEntries(records);
+  const first = entries[0]!;
+  return new Agent({
+    connect: {
+      lookup: (_host, opts, cb) => {
+        if (opts.all) {
+          cb(null, entries);
+          return;
+        }
+        cb(null, first.address, first.family);
+      },
+    },
+  });
 }
 
 function assertContentLengthWithinCap(response: Response, maxBytes: number): void {
@@ -257,7 +288,7 @@ interface FetchLoopContext {
   readonly redirectsLeft: number;
   readonly timeoutMs: number;
   readonly maxBytes: number;
-  readonly fetchFn: typeof fetch;
+  readonly customFetchFn?: typeof fetch;
   readonly lookupFn: DnsLookupAllFn;
   readonly allowedRedirectValidator?: (rawUrl: string) => URL;
 }
@@ -271,20 +302,15 @@ function resolveFetchLimits(options: ExternalFetchOptions) {
 }
 
 function buildFetchLoopContext(initialUrl: URL, options: ExternalFetchOptions): FetchLoopContext {
-  const ctx: FetchLoopContext = {
+  return {
     ...resolveFetchLimits(options),
     url: initialUrl,
-    fetchFn: options.fetchFn ?? fetch,
     lookupFn: options.dnsLookupFn ?? defaultDnsLookup,
+    ...(options.fetchFn ? { customFetchFn: options.fetchFn } : {}),
+    ...(options.allowedRedirectValidator
+      ? { allowedRedirectValidator: options.allowedRedirectValidator }
+      : {}),
   };
-  return attachRedirectValidator(ctx, options.allowedRedirectValidator);
-}
-
-function attachRedirectValidator(
-  ctx: FetchLoopContext,
-  validator?: (rawUrl: string) => URL
-): FetchLoopContext {
-  return validator ? { ...ctx, allowedRedirectValidator: validator } : ctx;
 }
 
 export async function safeExternalFetch(
@@ -300,17 +326,39 @@ export async function safeExternalFetch(
   return executeExternalLoop(buildFetchLoopContext(initialUrl, options));
 }
 
+async function performPinnedExternalGet(
+  ctx: FetchLoopContext,
+  records: readonly DnsAddressRecord[]
+): Promise<Response> {
+  const headers = {
+    'User-Agent': DEFAULT_USER_AGENT,
+    Accept: 'text/html,application/xml,application/json',
+  };
+  if (ctx.customFetchFn) {
+    return ctx.customFetchFn(ctx.url, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(ctx.timeoutMs),
+    });
+  }
+  const dispatcher = createPinnedDnsAgent(records);
+  try {
+    return await undiciFetch(ctx.url, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(ctx.timeoutMs),
+      dispatcher,
+    });
+  } finally {
+    await dispatcher.close();
+  }
+}
+
 async function executeExternalLoop(ctx: FetchLoopContext): Promise<ExternalFetchResponse> {
-  await assertPublicDns(ctx.url.hostname, ctx.lookupFn);
-  const response = await ctx.fetchFn(ctx.url, {
-    method: 'GET',
-    headers: {
-      'User-Agent': DEFAULT_USER_AGENT,
-      Accept: 'text/html,application/xml,application/json',
-    },
-    redirect: 'manual',
-    signal: AbortSignal.timeout(ctx.timeoutMs),
-  });
+  const records = await resolvePublicDns(ctx.url.hostname, ctx.lookupFn);
+  const response = await performPinnedExternalGet(ctx, records);
   if (REDIRECT_CODES.has(response.status)) {
     return followValidatedRedirect(ctx, response);
   }
@@ -322,6 +370,7 @@ async function followValidatedRedirect(
   ctx: FetchLoopContext,
   response: Response
 ): Promise<ExternalFetchResponse> {
+  await response.body?.cancel().catch(() => undefined);
   if (ctx.redirectsLeft <= 0) {
     throw new NpmSecurityError('External redirect limit exceeded.', 'SSRF_BLOCKED');
   }

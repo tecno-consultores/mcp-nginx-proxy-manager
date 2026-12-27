@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Tecno Consultores
 
 import { parse as parseYaml } from 'yaml';
+import { z } from 'zod';
 import { NpmConfigError, NpmSecurityError } from '../security/errors.js';
 import { readSecureTextFile } from '../security/fileGuard.js';
 import { validateEmail } from '../security/validators.js';
@@ -21,6 +22,21 @@ export interface ProxyDefaults {
   readonly allow_websocket_upgrade: boolean;
   readonly access_list_id: number;
 }
+
+const ProxyDefaultsPatchSchema = z
+  .object({
+    forward_scheme: z.enum(['http', 'https']).optional(),
+    certificate_id: z.number().int().min(0).optional(),
+    ssl_forced: z.boolean().optional(),
+    hsts_enabled: z.boolean().optional(),
+    hsts_subdomains: z.boolean().optional(),
+    http2_support: z.boolean().optional(),
+    caching_enabled: z.boolean().optional(),
+    block_exploits: z.boolean().optional(),
+    allow_websocket_upgrade: z.boolean().optional(),
+    access_list_id: z.number().int().min(0).optional(),
+  })
+  .strict();
 
 export const DEFAULT_PROXY_DEFAULTS: Readonly<ProxyDefaults> = Object.freeze({
   forward_scheme: 'http',
@@ -62,21 +78,33 @@ export interface RuntimeConfig {
   readonly allowAdvancedConfig: boolean;
   readonly allowAccountMutation: boolean;
   readonly allowCertExport: boolean;
-  readonly allowSelfMutation: boolean;
+  readonly allowProtectedDomainOverride: boolean;
   readonly approvalMode: ApprovalMode;
   readonly offline: boolean;
   readonly protectedDomainsExplicit: boolean;
+  readonly outputDir?: string;
+  readonly baselinePubkeyPath?: string;
+  readonly planSigningSecret?: string;
 }
 
 type EnvMap = Readonly<Record<string, string | undefined>>;
 
 const FORBIDDEN_CLEARTEXT_KEYS = new Set([
   'password',
+  'password_hash',
   'secret',
   'totp_secret',
   'cf_access_client_secret',
   'token',
   'api_token',
+  'certificate_key',
+  'private_key',
+  'passphrase',
+  'jwt',
+  'backup_codes',
+  'dns_provider_credentials',
+  'client_secret',
+  'signing_secret',
 ]);
 
 const BOOL_VALUES = new Map<string, boolean>([
@@ -93,6 +121,7 @@ const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 const VALID_PROFILES = new Set<ToolsetProfile>(['sre-ro', 'proxy-ops', 'tls-ops', 'full']);
 const VALID_APPROVALS = new Set<ApprovalMode>(['auto', 'elicitation-required', 'code-only']);
 const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
+const MIN_SIGNING_SECRET_LEN = 32;
 
 export function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
   const trimmed = raw?.trim().toLowerCase() ?? '';
@@ -149,14 +178,24 @@ function parseRawUrl(raw: string): URL {
   }
 }
 
+function stripIpv6Brackets(host: string): string {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+}
+
 export function normalizeNpmUrl(raw: string): { readonly baseUrl: string; readonly host: string } {
   const parsed = parseRawUrl(raw);
   if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
     throw new NpmConfigError(`NPM URL must use http:// or https://, got "${parsed.protocol}".`);
   }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new NpmSecurityError(
+      'Embedded credentials in NPM_URL are forbidden; use NPM_EMAIL and NPM_PASSWORD.',
+      'CLEARTEXT_SECRET_FORBIDDEN'
+    );
+  }
   const noSlash = trimTrailingSlashes(parsed.toString());
   const baseUrl = noSlash.endsWith('/api') ? noSlash.slice(0, -4) : noSlash;
-  return { baseUrl, host: parsed.hostname.toLowerCase() };
+  return { baseUrl, host: stripIpv6Brackets(parsed.hostname.toLowerCase()) };
 }
 
 function normalizeFingerprint(raw: string | undefined): string | undefined {
@@ -171,19 +210,32 @@ function normalizeFingerprint(raw: string | undefined): string | undefined {
   return compact.toLowerCase();
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function scanValueForCleartext(value: unknown, context: string): void {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      scanValueForCleartext(item, context);
+    }
+    return;
+  }
+  if (isPlainRecord(value)) {
+    assertNoCleartextFields(value, context);
+  }
+}
+
 function assertNoCleartextFields(obj: Record<string, unknown>, context: string): void {
-  for (const key of Object.keys(obj)) {
+  for (const [key, value] of Object.entries(obj)) {
     if (FORBIDDEN_CLEARTEXT_KEYS.has(key.toLowerCase())) {
       throw new NpmSecurityError(
         `Cleartext secret key "${key}" is forbidden in ${context}; use "*_env" reference instead.`,
         'CLEARTEXT_SECRET_FORBIDDEN'
       );
     }
+    scanValueForCleartext(value, context);
   }
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
 function optionalNonEmptyString(value: unknown): string | undefined {
@@ -230,10 +282,25 @@ function mergeProtectedDomains(
   return [...combined];
 }
 
-function parseProxyDefaults(raw: unknown): ProxyDefaults {
-  return isPlainRecord(raw)
-    ? { ...DEFAULT_PROXY_DEFAULTS, ...(raw as Partial<ProxyDefaults>) }
-    : { ...DEFAULT_PROXY_DEFAULTS };
+function assignDefinedProxyFields(patch: Record<string, unknown>): ProxyDefaults {
+  const merged: Record<string, unknown> = { ...DEFAULT_PROXY_DEFAULTS };
+  for (const [key, val] of Object.entries(patch)) {
+    if (val !== undefined) {
+      merged[key] = val;
+    }
+  }
+  return merged as unknown as ProxyDefaults;
+}
+
+function parseProxyDefaults(raw: unknown, instanceId: string): ProxyDefaults {
+  if (raw === undefined) {
+    return { ...DEFAULT_PROXY_DEFAULTS };
+  }
+  const parsed = ProxyDefaultsPatchSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new NpmConfigError(`Invalid proxy_defaults in inventory instance "${instanceId}".`);
+  }
+  return assignDefinedProxyFields(parsed.data);
 }
 
 function parseStringArray(raw: unknown): string[] {
@@ -275,8 +342,16 @@ function extractRecordExtras(raw: Record<string, unknown>, env: EnvMap): Optiona
   });
 }
 
-function parseRecordTimeout(raw: unknown): number {
-  return typeof raw === 'number' && Number.isInteger(raw) ? raw : 15_000;
+function parseRecordTimeout(raw: unknown, instanceId: string): number {
+  if (raw === undefined) {
+    return 15_000;
+  }
+  if (typeof raw !== 'number' || !isValidTimeoutMs(raw)) {
+    throw new NpmConfigError(
+      `Invalid timeout_ms for instance "${instanceId}" (expected integer 1000..300000).`
+    );
+  }
+  return raw;
 }
 
 function buildInstanceFromRecord(
@@ -294,14 +369,14 @@ function buildInstanceFromRecord(
     url: baseUrl,
     email,
     password,
-    timeoutMs: parseRecordTimeout(raw.timeout_ms),
+    timeoutMs: parseRecordTimeout(raw.timeout_ms, id),
     allowWrites: raw.allow_writes === true,
     protectedDomains: mergeProtectedDomains(
       host,
       globalProtected,
       parseStringArray(raw.protected_domains)
     ),
-    proxyDefaults: parseProxyDefaults(raw.proxy_defaults),
+    proxyDefaults: parseProxyDefaults(raw.proxy_defaults, id),
     ...extractRecordExtras(raw, env),
   };
 }
@@ -409,7 +484,47 @@ function parseApprovalMode(raw: string | undefined): ApprovalMode {
   return value;
 }
 
-export function loadRuntimeConfig(env: EnvMap = process.env): RuntimeConfig {
+function parsePlanSigningSecret(raw: string | undefined): string | undefined {
+  const secret = optionalNonEmptyString(raw);
+  if (secret !== undefined && secret.length < MIN_SIGNING_SECRET_LEN) {
+    throw new NpmSecurityError(
+      `NPM_PLAN_SIGNING_SECRET must be at least ${MIN_SIGNING_SECRET_LEN} characters.`,
+      'WEAK_PLAN_SIGNING_SECRET'
+    );
+  }
+  return secret;
+}
+
+function parseProtectedDomainOverride(env: EnvMap, warnFn: (msg: string) => void): boolean {
+  if (optionalNonEmptyString(env.NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE) !== undefined) {
+    return parseBoolEnv(env.NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE, false);
+  }
+  if (optionalNonEmptyString(env.NPM_ALLOW_SELF_MUTATION) !== undefined) {
+    warnFn(
+      '[mcp-nginx-proxy-manager] DEPRECATED: NPM_ALLOW_SELF_MUTATION only overrides S1 protected domains (never S7); migrate to NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE.'
+    );
+    return parseBoolEnv(env.NPM_ALLOW_SELF_MUTATION, false);
+  }
+  return false;
+}
+
+function buildOptionalRuntimePaths(env: EnvMap) {
+  const outputDir = optionalNonEmptyString(env.NPM_OUTPUT_DIR);
+  const baselinePubkeyPath = optionalNonEmptyString(env.NPM_BASELINE_PUBKEY_PATH);
+  const planSigningSecret = parsePlanSigningSecret(env.NPM_PLAN_SIGNING_SECRET);
+  return {
+    ...(outputDir !== undefined ? { outputDir } : {}),
+    ...(baselinePubkeyPath !== undefined ? { baselinePubkeyPath } : {}),
+    ...(planSigningSecret !== undefined ? { planSigningSecret } : {}),
+  };
+}
+
+export function loadRuntimeConfig(
+  env: EnvMap = process.env,
+  warnFn: (msg: string) => void = (msg) => {
+    process.stderr.write(`${msg}\n`);
+  }
+): RuntimeConfig {
   const globalProtected = parseCsvEnv(env.NPM_PROTECTED_DOMAINS);
   const inventoryFile = optionalNonEmptyString(env.NPM_INVENTORY_FILE);
   const loaded = inventoryFile
@@ -426,9 +541,10 @@ export function loadRuntimeConfig(env: EnvMap = process.env): RuntimeConfig {
     allowAdvancedConfig: parseBoolEnv(env.NPM_ALLOW_ADVANCED_CONFIG, false),
     allowAccountMutation: parseBoolEnv(env.NPM_ALLOW_ACCOUNT_MUTATION, false),
     allowCertExport: parseBoolEnv(env.NPM_ALLOW_CERT_EXPORT, false),
-    allowSelfMutation: parseBoolEnv(env.NPM_ALLOW_SELF_MUTATION, false),
+    allowProtectedDomainOverride: parseProtectedDomainOverride(env, warnFn),
     approvalMode: parseApprovalMode(env.NPM_APPROVAL_MODE),
     offline: parseBoolEnv(env.NPM_OFFLINE, false),
     protectedDomainsExplicit: globalProtected.length > 0,
+    ...buildOptionalRuntimePaths(env),
   };
 }

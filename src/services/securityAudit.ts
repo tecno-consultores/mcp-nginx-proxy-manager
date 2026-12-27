@@ -3,6 +3,7 @@
 
 import type { NpmClient } from '../client/npmClient.js';
 import { isVersionAtLeast, type NpmVersionTuple } from '../client/versionCompat.js';
+import { NpmValidationError } from '../security/errors.js';
 
 export type AuditSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
 export type AuditStatus = 'PASS' | 'FAIL';
@@ -39,6 +40,8 @@ export interface AuditSnapshot {
   readonly settings: readonly Record<string, unknown>[];
   readonly nowMs: number;
 }
+
+const OPEN_WILDCARD_ADDRESSES = new Set(['all', '0.0.0.0/0', '::/0']);
 
 function makeCheck(
   meta: {
@@ -219,15 +222,37 @@ function evaluateCertificateChecks(snap: AuditSnapshot): SecurityCheckResult[] {
   ];
 }
 
+function hasAnyRuleEntries(al: Record<string, unknown>): boolean {
+  const itemsLen = Array.isArray(al.items) ? al.items.length : toPosInt(al.item_count);
+  const clientsLen = Array.isArray(al.clients) ? al.clients.length : toPosInt(al.client_count);
+  return itemsLen > 0 || clientsLen > 0;
+}
+
+function trimLowerString(val: unknown): string {
+  return typeof val === 'string' ? val.trim().toLowerCase() : '';
+}
+
+function isWildcardAllowClient(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') {
+    return false;
+  }
+  const c = raw as { directive?: unknown; address?: unknown };
+  return (
+    trimLowerString(c.directive) === 'allow' &&
+    OPEN_WILDCARD_ADDRESSES.has(trimLowerString(c.address))
+  );
+}
+
+function hasOpenWildcardAllowRule(al: Record<string, unknown>): boolean {
+  return Array.isArray(al.clients) && al.clients.some(isWildcardAllowClient);
+}
+
 function evaluateAccessAndStreamChecks(snap: AuditSnapshot): SecurityCheckResult[] {
   const usedLists = new Set(
     snap.proxyHosts.map((h) => toPosInt(h.access_list_id)).filter((x) => x > 0)
   );
-  const emptyLists = snap.accessLists.filter(
-    (al) =>
-      (!Array.isArray(al.items) || al.items.length === 0) &&
-      (!Array.isArray(al.clients) || al.clients.length === 0)
-  );
+  const emptyLists = snap.accessLists.filter((al) => !hasAnyRuleEntries(al));
+  const openAllowLists = snap.accessLists.filter(hasOpenWildcardAllowRule);
   const passAuthLists = snap.accessLists.filter((al) => Boolean(al.pass_auth));
   const orphanLists = snap.accessLists.filter((al) => !usedLists.has(toPosInt(al.id)));
   const activeStreams = enabledHosts(snap.streams);
@@ -293,6 +318,16 @@ function evaluateAccessAndStreamChecks(snap: AuditSnapshot): SecurityCheckResult
       idsOf(activeRedirects.filter((r) => !r.block_exploits)),
       'Redirection host has block_exploits disabled.'
     ),
+    makeCheck(
+      {
+        id: 'NPM-SEC-021',
+        domain: 'ACCESS',
+        title: 'No wildcard allow-all IP rules in access lists',
+        severity: 'HIGH',
+      },
+      idsOf(openAllowLists),
+      'Access list permits unrestricted wildcard IP access (allow all / 0.0.0.0/0 / ::/0).'
+    ),
   ];
 }
 
@@ -343,7 +378,7 @@ export function evaluateAuditSnapshot(snap: AuditSnapshot): SecurityAuditReport 
     ...evaluateCertificateChecks(snap),
     ...evaluateAccessAndStreamChecks(snap),
     ...evaluatePlatformChecks(snap),
-  ];
+  ].toSorted((a, b) => a.id.localeCompare(b.id));
   const summary: Record<AuditSeverity, number> = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 };
   let failedChecks = 0;
   for (const item of results) {
@@ -360,6 +395,57 @@ export function evaluateAuditSnapshot(snap: AuditSnapshot): SecurityAuditReport 
     failedChecks,
     summary,
     results,
+  };
+}
+
+function asRecordArray(value: unknown, field: string): readonly Record<string, unknown>[] {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new NpmValidationError(`Snapshot field "${field}" must be an array.`);
+  }
+  return value.filter((item): item is Record<string, unknown> =>
+    Boolean(item && typeof item === 'object' && !Array.isArray(item))
+  );
+}
+
+function numOr(val: unknown, fallback: number): number {
+  return typeof val === 'number' ? val : fallback;
+}
+
+function parseSnapshotVersion(raw: unknown): NpmVersionTuple {
+  if (!raw || typeof raw !== 'object') {
+    return { major: 2, minor: 17, revision: 1 };
+  }
+  const v = raw as Record<string, unknown>;
+  return {
+    major: numOr(v.major, 2),
+    minor: numOr(v.minor, 17),
+    revision: numOr(v.revision, 0),
+  };
+}
+
+export function parseAuditSnapshotFromJson(
+  raw: unknown,
+  instanceId: string,
+  nowMs: number = Date.now()
+): AuditSnapshot {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new NpmValidationError('Offline audit snapshot must be a JSON object.');
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    instanceId,
+    version: parseSnapshotVersion(obj.version),
+    proxyHosts: asRecordArray(obj.proxyHosts, 'proxyHosts'),
+    redirectionHosts: asRecordArray(obj.redirectionHosts, 'redirectionHosts'),
+    deadHosts: asRecordArray(obj.deadHosts, 'deadHosts'),
+    streams: asRecordArray(obj.streams, 'streams'),
+    certificates: asRecordArray(obj.certificates, 'certificates'),
+    accessLists: asRecordArray(obj.accessLists, 'accessLists'),
+    settings: asRecordArray(obj.settings, 'settings'),
+    nowMs,
   };
 }
 
@@ -383,7 +469,7 @@ export async function runNpmSecurityAudit(
     client.get<Record<string, unknown>[]>('/nginx/dead-hosts'),
     client.get<Record<string, unknown>[]>('/nginx/streams'),
     client.get<Record<string, unknown>[]>('/nginx/certificates'),
-    client.get<Record<string, unknown>[]>('/nginx/access-lists'),
+    client.get<Record<string, unknown>[]>('/nginx/access-lists', { expand: 'items,clients' }),
     client.get<Record<string, unknown>[]>('/settings'),
   ]);
   return evaluateAuditSnapshot({

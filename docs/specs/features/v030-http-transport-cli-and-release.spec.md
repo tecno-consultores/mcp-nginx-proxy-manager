@@ -6,8 +6,8 @@
 - **Spec-ID:** SPEC-V030-HTTP-CLI-RELEASE
 - **Status:** APPROVED
 - **Origin:** FORWARD
-- **Scope:** `src/server/httpServer.ts`, `src/security/httpAuth.ts`, `src/security/auditLog.ts`, `src/cli/`, `tests/protocol/`, `tests/integration/`, `server.json`, `scripts/publicar-mcp.sh`
-- **Updated:** 2026-12-22
+- **Scope:** `src/server/httpServer.ts`, `src/runtime/bootstrap.ts`, `src/security/jwtVerifier.ts`, `src/security/rbac.ts`, `src/security/httpSecurity.ts`, `src/cli/`, `tests/protocol/`, `tests/integration/`, `server.json`, `scripts/publicar-mcp.sh`
+- **Updated:** 2026-12-27
 - **Approved-From:** `npm_mcp_analysis_and_plan.md` (11/11 `/grill-me` decisions approved by user `2026-12-22`)
 
 ## 1. Requirements (EARS)
@@ -35,4 +35,4 @@
 | REQ-023 | MUST | PASS | `src/security/httpSecurity.ts:86`, `src/server/httpServer.ts:472` | `tests/security/httpAuth.test.ts:386`, `tests/protocol/httpServer.test.ts:96` | Symlink-safe (`O_NOFOLLOW`) 0600 NDJSON audit log, SEC-06 redacted, zero request bodies/secrets |
 | REQ-024 | MUST | PASS | `src/cli/commands.ts:276`, `src/cli.ts:183` | `tests/unit/cliCommands.test.ts:49` | Full 9-subcommand CLI + `QA-CLI-TTY-01` + secret-flag exit 6 + `doctor` `docs_reachable` |
 | REQ-025 | MUST | PASS | `scripts/test-live-npm-docker.sh:4`, `scripts/qa.sh:27` | `scripts/test-live-npm-docker.sh:4` | Live `jc21/nginx-proxy-manager` `v2.17.1` E2E run + `./scripts/qa.sh pack` verified |
-| REQ-026 | MUST | PASS | `package.json:3`, `server.json:6`, `architecture/mcp-nginx-proxy-manager.calm.json:6` | `tests/unit/schemaDrift.test.ts:14` | Manifest parity `1.0.0`, Stryker `91.10%` MSI, Trivy 0 HIGH/CRITICAL, `docs-11x/propuestas/` handoff |
+| REQ-026 | MUST | PASS | `package.json:3`, `server.json:6`, `architecture/mcp-nginx-proxy-manager.calm.json:6` | `tests/unit/schemaDrift.test.ts:14` | Manifest parity (`v1.0.0`->`v1.2.0`), Stryker `MSI >= 80%`, Trivy 0 HIGH/CRITICAL, `docs-11x/propuestas/` handoff |

@@ -15,7 +15,8 @@ export interface JwtClaimValidationConfig {
 }
 
 export interface JwtVerifierConfig extends JwtClaimValidationConfig {
-  readonly publicKeyPem: string;
+  readonly publicKeyPem?: string;
+  readonly publicKeyObject?: crypto.KeyObject;
 }
 
 export interface VerifiedJwtClaims {
@@ -185,11 +186,19 @@ function validateClaims(
   return buildValidatedClaims(principalId, role, scopes, payload);
 }
 
+function parseKeyObjectSafely(pem: string): crypto.KeyObject {
+  try {
+    return crypto.createPublicKey(pem);
+  } catch {
+    throw new NpmSecurityError('Invalid JWT public key PEM format.', 'INVALID_JWT_PUBLIC_KEY');
+  }
+}
+
 export function createJwtPublicKeyObject(
   pem: string,
   expectedAlg: JwtSupportedAlg
 ): crypto.KeyObject {
-  const key = crypto.createPublicKey(pem);
+  const key = parseKeyObjectSafely(pem);
   if (!isStrongJwtPublicKey(key, expectedAlg)) {
     throw new NpmSecurityError(
       `JWT public key does not meet cryptographic requirements for ${expectedAlg} (RSA >= 2048 or EC P-256).`,
@@ -206,12 +215,19 @@ function isAcceptableHeader(
   return header.alg === expectedAlg && header.crit === undefined;
 }
 
+function resolveKeyObject(config: JwtVerifierConfig): crypto.KeyObject {
+  if (config.publicKeyObject) {
+    return config.publicKeyObject;
+  }
+  return createJwtPublicKeyObject(config.publicKeyPem ?? '', config.expectedAlg);
+}
+
 export function verifyPemJwt(token: string, config: JwtVerifierConfig): VerifiedJwtClaims | null {
   const parsed = parseJwtSections(token);
   if (parsed === null || !isAcceptableHeader(parsed.header, config.expectedAlg)) {
     return null;
   }
-  const key = createJwtPublicKeyObject(config.publicKeyPem, config.expectedAlg);
+  const key = resolveKeyObject(config);
   if (!verifySignature(parsed.signingInput, parsed.sigSeg, key, config.expectedAlg)) {
     return null;
   }

@@ -4,8 +4,10 @@
 import * as crypto from 'node:crypto';
 import type { ApprovalMode } from '../config/inventory.js';
 import { NpmSecurityError } from '../security/errors.js';
+import { redactErrorMessage } from '../security/redactor.js';
 
 export const MAX_PLAN_TTL_SECONDS = 300;
+const MIN_SIGNING_SECRET_BYTES = 32;
 
 export interface DestructivePlanInput {
   readonly instanceId: string;
@@ -34,6 +36,7 @@ export interface PlanApprovalInput {
   readonly approvalMode: ApprovalMode;
   readonly approvalCode?: string;
   readonly explicitApproved?: boolean;
+  readonly liveSnapshotSha256?: string;
   readonly nowMs?: number;
 }
 
@@ -55,6 +58,25 @@ export interface SafeRollbackReceipt<TResult> {
 
 function sha256Hex(payload: string): string {
   return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+function canonicalizeForHash(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeForHash);
+  }
+  if (value !== null && typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value).toSorted((a, b) => a.localeCompare(b))) {
+      out[key] = canonicalizeForHash(rec[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function computeSnapshotSha256(snapshot: Readonly<Record<string, unknown>>): string {
+  return sha256Hex(JSON.stringify(canonicalizeForHash(snapshot)));
 }
 
 function canonicalSignatureInput(plan: Omit<SignedDestructivePlan, 'signatureHex'>): string {
@@ -101,25 +123,74 @@ function assertApprovalSatisfied(plan: SignedDestructivePlan, input: PlanApprova
   }
 }
 
+function assertSnapshotMatches(
+  plan: SignedDestructivePlan,
+  liveSnapshotSha256: string | undefined
+): void {
+  if (
+    liveSnapshotSha256 !== undefined &&
+    !safeEqualStrings(plan.snapshotSha256, liveSnapshotSha256)
+  ) {
+    throw new NpmSecurityError(
+      'Target resource changed after destructive plan creation; re-plan before applying.',
+      'PLAN_SNAPSHOT_DRIFT'
+    );
+  }
+}
+
+function resolveSigningSecret(raw?: string): Buffer {
+  if (raw === undefined) {
+    return crypto.randomBytes(32);
+  }
+  const buf = Buffer.from(raw, 'utf8');
+  if (buf.byteLength < MIN_SIGNING_SECRET_BYTES) {
+    throw new NpmSecurityError(
+      `Plan signing secret must be at least ${MIN_SIGNING_SECRET_BYTES} bytes.`,
+      'WEAK_PLAN_SIGNING_SECRET'
+    );
+  }
+  return buf;
+}
+
+function pruneMapByExpiry<T>(map: Map<string, T>, isExpired: (val: T) => boolean): void {
+  for (const [key, val] of map.entries()) {
+    if (isExpired(val)) {
+      map.delete(key);
+    }
+  }
+}
+
 export class HybridSafeModePlanner {
   private readonly signingSecret: Buffer;
   private readonly now: () => number;
   private readonly plans = new Map<string, SignedDestructivePlan>();
-  private readonly consumedNonces = new Set<string>();
+  private readonly consumedNonces = new Map<string, number>();
 
   constructor(options: { readonly signingSecret?: string; readonly now?: () => number } = {}) {
-    this.signingSecret = options.signingSecret
-      ? Buffer.from(options.signingSecret, 'utf8')
-      : crypto.randomBytes(32);
+    this.signingSecret = resolveSigningSecret(options.signingSecret);
     this.now = options.now ?? Date.now;
   }
 
+  pruneExpired(nowMs: number = this.now()): void {
+    pruneMapByExpiry(this.plans, (plan) => nowMs > plan.expiresAtMs);
+    pruneMapByExpiry(this.consumedNonces, (expiresAtMs) => nowMs > expiresAtMs);
+  }
+
+  getActivePlanCount(): number {
+    return this.plans.size;
+  }
+
+  getConsumedNonceCount(): number {
+    return this.consumedNonces.size;
+  }
+
   createPlan(input: DestructivePlanInput): SignedDestructivePlan {
+    const createdAtMs = this.now();
+    this.pruneExpired(createdAtMs);
     const ttl = Math.min(
       Math.max(10, input.ttlSeconds ?? MAX_PLAN_TTL_SECONDS),
       MAX_PLAN_TTL_SECONDS
     );
-    const createdAtMs = this.now();
     const unsigned: Omit<SignedDestructivePlan, 'signatureHex'> = {
       planId: `plan_${crypto.randomBytes(8).toString('hex')}`,
       nonce: crypto.randomBytes(16).toString('hex'),
@@ -127,7 +198,7 @@ export class HybridSafeModePlanner {
       action: input.action,
       resourcePath: input.resourcePath,
       targetId: input.targetId,
-      snapshotSha256: sha256Hex(JSON.stringify(input.previewSnapshot)),
+      snapshotSha256: computeSnapshotSha256(input.previewSnapshot),
       createdAtMs,
       expiresAtMs: createdAtMs + ttl * 1000,
       approvalCode: crypto.randomBytes(4).toString('hex').toUpperCase(),
@@ -139,11 +210,13 @@ export class HybridSafeModePlanner {
   }
 
   getPlan(planId: string): SignedDestructivePlan | undefined {
+    this.pruneExpired();
     return this.plans.get(planId);
   }
 
   verifyAndConsume(plan: SignedDestructivePlan, input: PlanApprovalInput): void {
     const nowMs = input.nowMs ?? this.now();
+    this.pruneExpired(nowMs);
     const expectedSig = this.sign(plan);
     if (!safeEqualStrings(expectedSig, plan.signatureHex)) {
       throw new NpmSecurityError(
@@ -157,8 +230,9 @@ export class HybridSafeModePlanner {
     if (this.consumedNonces.has(plan.nonce)) {
       throw new NpmSecurityError('Destructive plan nonce was already consumed.', 'PLAN_REPLAY');
     }
+    assertSnapshotMatches(plan, input.liveSnapshotSha256);
     assertApprovalSatisfied(plan, input);
-    this.consumedNonces.add(plan.nonce);
+    this.consumedNonces.set(plan.nonce, plan.expiresAtMs);
     this.plans.delete(plan.planId);
   }
 
@@ -178,9 +252,10 @@ async function attemptRollback(
     await rollback(snapshot);
     return { rolledBack: true };
   } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
     return {
       rolledBack: false,
-      rollbackError: err instanceof Error ? err.message : String(err),
+      rollbackError: redactErrorMessage(raw),
     };
   }
 }
@@ -204,11 +279,12 @@ export async function executeWithRollback<TResult>(
     };
   } catch (err) {
     const rb = await attemptRollback(callbacks.rollback, snapshot);
+    const raw = err instanceof Error ? err.message : String(err);
     return {
       applied: false,
       verified: false,
       ...rb,
-      failureReason: err instanceof Error ? err.message : String(err),
+      failureReason: redactErrorMessage(raw),
     };
   }
 }

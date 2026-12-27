@@ -5,7 +5,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { runCli, runCliAsync, type CliIo } from '../../src/cli.js';
+import { runCliAsync, type CliIo } from '../../src/cli.js';
 import {
   RECOMMENDED_UPGRADE_COMMAND,
   isNewerSemver,
@@ -245,13 +245,12 @@ describe('REQ-027..REQ-028: assertAllowedNpmRegistryUrl & probeNpmUpdateCheck', 
   });
 });
 
-describe('REQ-029: Assisted upgrade command (npx cache pruning, anti-symlink, skill sync)', () => {
-  it('REQ-029 prunes exclusive and shared npx caches, honors dry-run/offline/cache-only, and syncs SKILL.md', async () => {
+describe('REQ-029 & REQ-037: Assisted upgrade command (npx cache pruning, pure JSON, anti-symlink, skill sync)', () => {
+  it('REQ-029 & REQ-037 prunes exclusive/shared npx caches, emits pure JSON on --dir --json, and supports --dir=<path>', async () => {
     const home = makeTempDir('mcp-npm-upg-home-');
     const customCache = path.join(home, 'custom-npm-cache');
     const npxRoot = path.join(customCache, '_npx');
 
-    // Exclusive hash dir
     const exclHash = path.join(npxRoot, 'hash-exclusive');
     const exclPkg = path.join(exclHash, 'node_modules', ...PACKAGE_NAME.split('/'));
     fs.mkdirSync(exclPkg, { recursive: true });
@@ -260,7 +259,6 @@ describe('REQ-029: Assisted upgrade command (npx cache pruning, anti-symlink, sk
       JSON.stringify({ dependencies: { [PACKAGE_NAME]: '^1.0.0' } })
     );
 
-    // Shared hash dir (with another package + .bin symlink)
     const sharedHash = path.join(npxRoot, 'hash-shared');
     const sharedPkg = path.join(sharedHash, 'node_modules', ...PACKAGE_NAME.split('/'));
     const sharedBinDir = path.join(sharedHash, 'node_modules', '.bin');
@@ -276,7 +274,6 @@ describe('REQ-029: Assisted upgrade command (npx cache pruning, anti-symlink, sk
       JSON.stringify({ dependencies: { [PACKAGE_NAME]: '^1.0.0', other: '^1.0.0' } })
     );
 
-    // Corrupt package.json + empty deps + devDeps + empty dir + non-dir file
     const corruptHash = path.join(npxRoot, 'hash-corrupt');
     const corruptPkg = path.join(corruptHash, 'node_modules', ...PACKAGE_NAME.split('/'));
     fs.mkdirSync(corruptPkg, { recursive: true });
@@ -311,10 +308,10 @@ describe('REQ-029: Assisted upgrade command (npx cache pruning, anti-symlink, sk
         npmFetchFn: async () => new Response(JSON.stringify({ version: '1.3.0' }), { status: 200 }),
       },
     });
-    expect(await runCliAsync(['upgrade', '--dry-run', '--dir', skillDir, '--json'], dryIo.io)).toBe(
-      EXIT_OK
-    );
-    const dryReport = JSON.parse(dryIo.out[0]!) as Record<string, unknown>;
+    expect(
+      await runCliAsync(['upgrade', '--dry-run', `--dir=${skillDir}`, '--json'], dryIo.io)
+    ).toBe(EXIT_OK);
+    const dryReport = JSON.parse(dryIo.out.join('\n')) as Record<string, unknown>;
     expect(dryReport.dry_run).toBe(true);
     expect(dryReport.update_available).toBe(true);
     expect(dryReport.latest_version).toBe('1.3.0');
@@ -323,40 +320,51 @@ describe('REQ-029: Assisted upgrade command (npx cache pruning, anti-symlink, sk
     expect(dryReport.skills_synced).toBe(false);
     expect(fs.existsSync(exclHash)).toBe(true);
 
-    // Real apply removes targets and syncs SKILL.md
-    const applyIo = createIo({
+    // REQ-037: Real apply with --dir + --json emits PURE parseable JSON on stdout (no prose mixed in!)
+    const applyJsonIo = createIo({
       env: { NPM_CONFIG_CACHE: customCache, NPM_OFFLINE: 'true' },
       deps: { homeDir: home, currentVersion: '1.0.0' },
     });
-    expect(await runCliAsync(['upgrade', '--dir', skillDir], applyIo.io)).toBe(EXIT_OK);
+    expect(await runCliAsync(['upgrade', '--dir', skillDir, '--json'], applyJsonIo.io)).toBe(
+      EXIT_OK
+    );
+    const applyJson = JSON.parse(applyJsonIo.out.join('\n')) as Record<string, unknown>;
+    expect(applyJson.skills_synced).toBe(true);
     expect(fs.existsSync(exclHash)).toBe(false);
     expect(fs.existsSync(sharedPkg)).toBe(false);
     expect(fs.existsSync(path.join(sharedBinDir, 'mcp-nginx-proxy-manager'))).toBe(false);
     expect(fs.existsSync(sharedHash)).toBe(true);
     expect(fs.existsSync(corruptPkg)).toBe(false);
     expect(fs.existsSync(path.join(skillDir, 'SKILL.md'))).toBe(true);
-    expect(applyIo.out.join('\n')).toContain('APPLIED');
-    expect(applyIo.out.join('\n')).toContain('skipped_offline');
+
+    // Human prose apply output
+    const proseIo = createIo({
+      env: { NPM_CONFIG_CACHE: customCache, NPM_OFFLINE: 'true' },
+      deps: { homeDir: home, currentVersion: '1.0.0' },
+    });
+    expect(await runCliAsync(['upgrade', '--dir', skillDir], proseIo.io)).toBe(EXIT_OK);
+    expect(proseIo.out.join('\n')).toContain('APPLIED');
+    expect(proseIo.out.join('\n')).toContain('skipped_offline');
 
     // Empty cache + cache-only + offline + help + invalid flags
     expect(findStaleNpxCacheTargets(path.join(home, 'missing'))).toEqual([]);
     const cacheOnlyIo = createIo({ env: { NPM_OFFLINE: '1' }, deps: { homeDir: home } });
-    expect(await runCliAsync(['upgrade', '--cache-only', '--offline'], cacheOnlyIo.io)).toBe(
-      EXIT_OK
-    );
+    expect(
+      await runCliAsync(['upgrade', '--cache-only', '--offline', '--json'], cacheOnlyIo.io)
+    ).toBe(EXIT_OK);
+    expect(JSON.parse(cacheOnlyIo.out.join('\n')).cache_only).toBe(true);
 
     const helpIo = createIo();
     expect(await runCliAsync(['upgrade', '--help'], helpIo.io)).toBe(EXIT_OK);
     expect(helpIo.out.join('\n')).toContain('--cache-only');
     expect(await runCliAsync(['upgrade', '-h'], createIo().io)).toBe(EXIT_OK);
 
-    const badFlagIo = createIo();
-    expect(await runCliAsync(['upgrade', '--unknown'], badFlagIo.io)).toBe(EXIT_CONFIG);
-    const missingDirIo = createIo();
-    expect(await runCliAsync(['upgrade', '--dir'], missingDirIo.io)).toBe(EXIT_CONFIG);
+    expect(await runCliAsync(['upgrade', '--unknown'], createIo().io)).toBe(EXIT_CONFIG);
+    expect(await runCliAsync(['upgrade', '--dir'], createIo().io)).toBe(EXIT_CONFIG);
+    expect(await runCliAsync(['upgrade', '--dir='], createIo().io)).toBe(EXIT_CONFIG);
   });
 
-  it('REQ-029 blocks symlink traversal inside _npx cache prune targets fail-closed', async () => {
+  it('REQ-029 & REQ-037 blocks symlinked npxRoot and symlink traversal inside _npx cache fail-closed', async () => {
     const home = makeTempDir('mcp-npm-sym-');
     const npxRoot = path.join(home, '.npm', '_npx');
     const outsideDir = path.join(home, 'outside-victim');
@@ -371,7 +379,24 @@ describe('REQ-029: Assisted upgrade command (npx cache pruning, anti-symlink, sk
     expect(symIo.err.join('\n')).toContain('SYMLINK_BLOCKED');
     expect(fs.existsSync(outsideDir)).toBe(true);
 
-    // Direct runUpgradeCommandAsync error fallback + boundary escape + unavailable registry + sync fallback
+    // REQ-037: Symlinked npxRoot AND symlinked parent (.npm) are blocked fail-closed
+    const symHome = makeTempDir('mcp-npm-symroot-');
+    fs.mkdirSync(path.join(symHome, '.npm'), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(symHome, '.npm', '_npx'));
+    const symRootIo = createIo({ env: { NPM_OFFLINE: 'true' }, deps: { homeDir: symHome } });
+    expect(await runCliAsync(['upgrade', '--offline'], symRootIo.io)).toBe(EXIT_SECURITY);
+    expect(symRootIo.err.join('\n')).toContain('SYMLINK_BLOCKED');
+
+    const symParentHome = makeTempDir('mcp-npm-symparent-');
+    fs.symlinkSync(outsideDir, path.join(symParentHome, '.npm'));
+    const symParentIo = createIo({
+      env: { NPM_OFFLINE: 'true' },
+      deps: { homeDir: symParentHome },
+    });
+    expect(await runCliAsync(['upgrade', '--offline'], symParentIo.io)).toBe(EXIT_SECURITY);
+    expect(symParentIo.err.join('\n')).toContain('SYMLINK_BLOCKED');
+
+    // Direct runUpgradeCommandAsync error fallback + boundary escape + unavailable registry
     const directOut: string[] = [];
     const directErr: string[] = [];
     const directCode = await runUpgradeCommandAsync(
@@ -396,9 +421,5 @@ describe('REQ-029: Assisted upgrade command (npx cache pruning, anti-symlink, sk
       )
     ).toBe(EXIT_OK);
     expect(JSON.parse(errRegOut[0]!).latest_version).toBe('unavailable');
-
-    const syncUpgrade = createIo();
-    expect(runCli(['upgrade'], syncUpgrade.io)).toBe(EXIT_OK);
-    expect(syncUpgrade.out.join('\n')).toContain('npm install -g');
   });
 });

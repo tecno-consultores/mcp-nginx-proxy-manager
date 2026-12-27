@@ -23,6 +23,7 @@ import { isToolVisible } from './toolProfiles.js';
 
 export interface NpmMcpServerOptions {
   readonly runtime: RuntimeConfig;
+  readonly clients?: ReadonlyMap<string, NpmClient>;
   readonly clientDeps?: NpmClientDeps;
   readonly docsCache?: DocsIndexCache;
   readonly docsDeps?: DocsGroundingDeps;
@@ -31,6 +32,7 @@ export interface NpmMcpServerOptions {
   readonly cveOptions?: CveCheckOptions;
   readonly profileOverride?: ToolsetProfile;
   readonly principalHasMutate?: boolean;
+  readonly principalHasAudit?: boolean;
   readonly nowMs?: () => number;
 }
 
@@ -38,9 +40,11 @@ export interface CreatedNpmMcpServer {
   readonly server: McpServer;
   readonly registeredToolNames: readonly string[];
   readonly planner: HybridSafeModePlanner;
+  readonly clients: ReadonlyMap<string, NpmClient>;
+  readonly closeClients: () => Promise<void>;
 }
 
-function buildClientsMap(
+export function buildClientsMap(
   runtime: RuntimeConfig,
   clientDeps?: NpmClientDeps
 ): Map<string, NpmClient> {
@@ -51,6 +55,27 @@ function buildClientsMap(
   return map;
 }
 
+function buildMcpElicitApproval(server: McpServer): (message: string) => Promise<boolean | null> {
+  return async (message: string): Promise<boolean | null> => {
+    const caps = server.server.getClientCapabilities();
+    if (!caps?.elicitation) {
+      return null;
+    }
+    const result = await server.server.elicitInput({
+      mode: 'form',
+      message,
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          confirm: { type: 'boolean', title: 'Confirm destructive NPM operation' },
+        },
+        required: ['confirm'],
+      },
+    });
+    return result.action === 'accept' && result.content?.confirm === true;
+  };
+}
+
 function pickOptionalContextHooks(options: NpmMcpServerOptions) {
   return {
     ...(options.tlsProbeFn ? { tlsProbeFn: options.tlsProbeFn } : {}),
@@ -58,10 +83,14 @@ function pickOptionalContextHooks(options: NpmMcpServerOptions) {
     ...(options.principalHasMutate !== undefined
       ? { principalHasMutate: options.principalHasMutate }
       : {}),
+    ...(options.principalHasAudit !== undefined
+      ? { principalHasAudit: options.principalHasAudit }
+      : {}),
   };
 }
 
 function createRuntimeContext(
+  server: McpServer,
   options: NpmMcpServerOptions,
   clients: ReadonlyMap<string, NpmClient>
 ): ToolRuntimeContext {
@@ -74,7 +103,7 @@ function createRuntimeContext(
     return client;
   };
   const baseDocsDeps: DocsGroundingDeps = {
-    localSchemaFetcher: () => getClient().get<unknown>('/schema'),
+    localSchemaFetcher: (instId?: string) => getClient(instId).get<unknown>('/schema'),
     ...options.docsDeps,
   };
   return {
@@ -83,6 +112,7 @@ function createRuntimeContext(
     listClients: () => [...clients.values()],
     docsCache: options.docsCache ?? new DocsIndexCache(),
     docsDeps: baseDocsDeps,
+    elicitApproval: buildMcpElicitApproval(server),
     nowMs: options.nowMs ?? Date.now,
     ...pickOptionalContextHooks(options),
   };
@@ -102,7 +132,7 @@ function registerSingleTool(server: McpServer, spec: ToolSpec, ctx: ToolRuntimeC
       try {
         const res = await spec.execute(ctx, args);
         return buildDualToolResult({
-          ok: true,
+          ok: res.ok ?? res.status !== 'ERROR',
           tool: spec.name,
           status: res.status ?? 'OK',
           summary: res.summary,
@@ -116,11 +146,20 @@ function registerSingleTool(server: McpServer, spec: ToolSpec, ctx: ToolRuntimeC
   );
 }
 
+function createPlannerFromOptions(options: NpmMcpServerOptions): HybridSafeModePlanner {
+  if (options.planner) {
+    return options.planner;
+  }
+  const secret = options.runtime.planSigningSecret;
+  return new HybridSafeModePlanner(secret ? { signingSecret: secret } : {});
+}
+
 export function createNpmMcpServer(options: NpmMcpServerOptions): CreatedNpmMcpServer {
   const server = new McpServer({ name: PACKAGE_NAME, version: PACKAGE_VERSION });
-  const clients = buildClientsMap(options.runtime, options.clientDeps);
-  const planner = options.planner ?? new HybridSafeModePlanner();
-  const ctx = createRuntimeContext(options, clients);
+  const ownsClients = options.clients === undefined;
+  const clients = options.clients ?? buildClientsMap(options.runtime, options.clientDeps);
+  const planner = createPlannerFromOptions(options);
+  const ctx = createRuntimeContext(server, options, clients);
   const profile = options.profileOverride ?? options.runtime.toolsetProfile;
   const catalog = [...buildAllReadTools(), ...buildAllMutationTools(planner)];
   const registeredToolNames: string[] = [];
@@ -140,5 +179,15 @@ export function createNpmMcpServer(options: NpmMcpServerOptions): CreatedNpmMcpS
   }
   registerNpmResources(server, ctx);
   registerNpmPrompts(server);
-  return { server, registeredToolNames, planner };
+  return {
+    server,
+    registeredToolNames,
+    planner,
+    clients,
+    closeClients: async () => {
+      if (ownsClients) {
+        await Promise.all([...clients.values()].map((c) => c.close()));
+      }
+    },
+  };
 }

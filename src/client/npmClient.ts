@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Tecno Consultores
 
 import * as fs from 'node:fs';
-import * as tls from 'node:tls';
-import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici';
+import * as path from 'node:path';
+import type * as tls from 'node:tls';
+import { Agent, buildConnector, fetch as undiciFetch, type Dispatcher } from 'undici';
 import type { NpmInstanceConfig } from '../config/inventory.js';
 import {
   NpmApiError,
@@ -24,8 +25,10 @@ import {
 
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
 const DEFAULT_TOKEN_LIFETIME_MS = 60 * 60 * 1000;
+const MAX_CA_FILE_BYTES = 1024 * 1024;
 const INSPECT_SYMBOL = Symbol.for('nodejs.util.inspect.custom');
 const AUTH_ERROR_STATUSES = new Set([400, 401, 403]);
+const GATEWAY_FAILURE_STATUSES = new Set([502, 503, 504]);
 const TIMEOUT_NAMES = new Set(['TimeoutError', 'AbortError']);
 
 export type QueryParams = Readonly<Record<string, string | number | boolean | undefined>>;
@@ -50,24 +53,69 @@ interface TokenApiResponse {
   readonly challenge_token?: string;
 }
 
-function buildTlsConnectOptions(config: NpmInstanceConfig): Record<string, unknown> {
-  const opts: Record<string, unknown> = {};
+function readSafeCaBundle(caFile: string): string {
+  const resolved = path.resolve(caFile);
+  let stats: fs.Stats;
+  try {
+    stats = fs.lstatSync(resolved);
+  } catch {
+    throw new NpmSecurityError(`TLS CA file does not exist: ${resolved}`, 'FILE_NOT_FOUND');
+  }
+  if (stats.isSymbolicLink() || !stats.isFile() || stats.size > MAX_CA_FILE_BYTES) {
+    throw new NpmSecurityError(`Refusing unsafe TLS CA file: ${resolved}`, 'UNSAFE_CA_FILE');
+  }
+  return fs.readFileSync(resolved, 'utf8');
+}
+
+function buildConnectorOptions(config: NpmInstanceConfig): buildConnector.BuildOptions {
+  const opts: buildConnector.BuildOptions = {};
   if (config.tlsCaFile) {
-    opts.ca = fs.readFileSync(config.tlsCaFile, 'utf8');
+    opts.ca = readSafeCaBundle(config.tlsCaFile);
   }
   if (config.tlsFingerprintSha256) {
-    const pin = config.tlsFingerprintSha256;
-    opts.rejectUnauthorized = false;
-    opts.checkServerIdentity = (_host: string, cert: tls.PeerCertificate) =>
-      verifyCertPin(cert, pin);
+    opts.maxCachedSessions = 0;
+    if (!config.tlsCaFile) {
+      opts.rejectUnauthorized = false;
+    }
   }
   return opts;
+}
+
+function verifySocketPinAndDispatch(
+  socket: tls.TLSSocket,
+  pin: string,
+  cb: buildConnector.Callback
+): void {
+  const pinErr = verifyCertPin(socket.getPeerCertificate(), pin);
+  if (pinErr) {
+    socket.destroy(pinErr);
+    cb(pinErr, null);
+    return;
+  }
+  cb(null, socket);
+}
+
+function buildPinnedConnector(config: NpmInstanceConfig): buildConnector.connector {
+  const baseConnect = buildConnector(buildConnectorOptions(config));
+  const pin = config.tlsFingerprintSha256;
+  if (!pin) {
+    return baseConnect;
+  }
+  return (opts, cb) => {
+    baseConnect(opts, (err, socket) => {
+      if (err) {
+        cb(err, null);
+        return;
+      }
+      verifySocketPinAndDispatch(socket as tls.TLSSocket, pin, cb);
+    });
+  };
 }
 
 export function buildTlsDispatcher(config: NpmInstanceConfig): Dispatcher | undefined {
   const needsCustomTls =
     config.url.startsWith('https://') && Boolean(config.tlsCaFile || config.tlsFingerprintSha256);
-  return needsCustomTls ? new Agent({ connect: buildTlsConnectOptions(config) }) : undefined;
+  return needsCustomTls ? new Agent({ connect: buildPinnedConnector(config) }) : undefined;
 }
 
 export function verifyCertPin(cert: tls.PeerCertificate, expectedHex: string): Error | undefined {
@@ -121,13 +169,12 @@ function parseJsonOrText(rawText: string): unknown {
   }
 }
 
-/* v8 ignore start */
 async function performUndiciFetch(
   url: URL,
   init: RequestInit,
   dispatcher: Dispatcher
 ): Promise<Response> {
-  const res = await undiciFetch(url, {
+  return undiciFetch(url, {
     method: init.method ?? 'GET',
     headers: init.headers as Record<string, string>,
     redirect: 'manual',
@@ -135,9 +182,15 @@ async function performUndiciFetch(
     ...(typeof init.body === 'string' ? { body: init.body } : {}),
     dispatcher,
   });
-  return res;
 }
-/* v8 ignore stop */
+
+function unwrapSecurityCause(error: unknown): NpmSecurityError | null {
+  if (error instanceof NpmSecurityError) {
+    return error;
+  }
+  const cause = error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
+  return cause instanceof NpmSecurityError ? cause : null;
+}
 
 interface ResolvedClientDeps {
   readonly fetchFn: typeof fetch;
@@ -162,6 +215,18 @@ function resolveClientDeps(config: NpmInstanceConfig, deps: NpmClientDeps): Reso
     circuitBreaker: deps.circuitBreaker ?? new InstanceCircuitBreaker({ now }),
     updateMutex: deps.updateMutex ?? new ResourceUpdateMutex(),
   };
+}
+
+function parseTokenJsonSafely(rawText: string): TokenApiResponse {
+  try {
+    const parsed: unknown = JSON.parse(rawText);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Fall through to structured auth error
+  }
+  throw new NpmAuthError('NPM authentication returned non-JSON response.');
 }
 
 export class NpmClient {
@@ -195,6 +260,12 @@ export class NpmClient {
     return this.toString();
   }
 
+  async close(): Promise<void> {
+    if (this.dispatcher) {
+      await this.dispatcher.close();
+    }
+  }
+
   invalidateToken(): void {
     this.token = undefined;
     this.tokenExpiresAt = 0;
@@ -202,6 +273,23 @@ export class NpmClient {
 
   async get<T = unknown>(apiPath: string, query?: QueryParams): Promise<T> {
     return this.request<T>('GET', apiPath, query ? { query } : {});
+  }
+
+  async getBinary(apiPath: string, retryAuth = true): Promise<Buffer> {
+    this.circuitBreaker.assertCanRequest(this.config.id);
+    const token = await this.ensureToken();
+    const response = await this.sendRaw('GET', apiPath, {}, token);
+    if (response.status === 401 && retryAuth) {
+      this.invalidateToken();
+      return this.getBinary(apiPath, false);
+    }
+    if (!response.ok) {
+      throw new NpmApiError(
+        `NPM API GET ${apiPath} failed with HTTP ${response.status}`,
+        response.status
+      );
+    }
+    return Buffer.from(await response.arrayBuffer());
   }
 
   async post<T = unknown>(apiPath: string, body?: unknown): Promise<T> {
@@ -232,7 +320,8 @@ export class NpmClient {
   ): Promise<T> {
     const lockKey = `${this.config.id}:${resource}:${id}`;
     return this.updateMutex.runExclusive(lockKey, async () => {
-      const existing = await this.get<Record<string, unknown>>(`/nginx/${resource}/${id}`);
+      const query = resource === 'access-lists' ? { expand: 'items,clients' } : undefined;
+      const existing = await this.get<Record<string, unknown>>(`/nginx/${resource}/${id}`, query);
       const payload = mergeUpdatePayload(resource, existing, updates);
       return this.put<T>(`/nginx/${resource}/${id}`, payload);
     });
@@ -310,7 +399,7 @@ export class NpmClient {
     if (!response.ok) {
       throw new NpmAuthError(`NPM login failed with HTTP ${response.status}.`, response.status);
     }
-    return (await response.json()) as TokenApiResponse;
+    return parseTokenJsonSafely(await response.text());
   }
 
   private async sendRaw(
@@ -337,12 +426,20 @@ export class NpmClient {
     });
   }
 
+  private recordResponseOutcome(status: number): void {
+    if (GATEWAY_FAILURE_STATUSES.has(status)) {
+      this.circuitBreaker.recordFailure();
+      return;
+    }
+    this.circuitBreaker.recordSuccess();
+  }
+
   private async executeFetch(url: URL, init: RequestInit): Promise<Response> {
     try {
       const response = this.dispatcher
         ? await performUndiciFetch(url, init, this.dispatcher)
         : await this.fetchFn(url, init);
-      this.circuitBreaker.recordSuccess();
+      this.recordResponseOutcome(response.status);
       return response;
     } catch (error) {
       this.circuitBreaker.recordFailure();
@@ -351,8 +448,9 @@ export class NpmClient {
   }
 
   private wrapTransportError(error: unknown): Error {
-    if (error instanceof NpmSecurityError) {
-      return error;
+    const secErr = unwrapSecurityCause(error);
+    if (secErr) {
+      return secErr;
     }
     if (error instanceof Error && TIMEOUT_NAMES.has(error.name)) {
       return new NpmTransportError(

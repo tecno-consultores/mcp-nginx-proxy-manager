@@ -15,6 +15,7 @@ import {
   isVersionAtLeast,
   mergeUpdatePayload,
   parseNpmVersionResponse,
+  sanitizeCreatePayload,
   supportsNativeRestLogs,
 } from '../../src/client/versionCompat.js';
 import { DEFAULT_PROXY_DEFAULTS, type NpmInstanceConfig } from '../../src/config/inventory.js';
@@ -41,8 +42,8 @@ function baseInstance(overrides: Partial<NpmInstanceConfig> = {}): NpmInstanceCo
   };
 }
 
-describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP & Compat', () => {
-  it('REQ-005 coalesces concurrent logins, retries once on 401, and never leaks JWT in toString/inspect', async () => {
+describe('REQ-005..REQ-007, REQ-030 & REQ-036: Adaptive NpmClient, Binary ZIP, Circuit Breaker, TOTP & Compat', () => {
+  it('REQ-005 & REQ-036 coalesces logins, retries 401 on JSON & binary ZIP download, and hides JWT in toString/inspect', async () => {
     const fake = new FakeNpmServer({ expireTokenOnce: true });
     const client = new NpmClient(baseInstance(), { fetchFn: fake.createFetch() });
     expect(client.toString()).toContain('[unauthenticated]');
@@ -53,13 +54,24 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
     ]);
     expect(a.id).toBe(1);
     expect(b.id).toBe(1);
-    expect(fake.loginCalls).toBe(2); // initial coalesced login + single 401 re-auth
+    expect(fake.loginCalls).toBe(2);
     expect(client.toString()).toContain('[authenticated]');
     expect(client.toString()).not.toContain('fake-jwt');
     const customInspect = (client as unknown as Record<symbol, () => string>)[
       Symbol.for('nodejs.util.inspect.custom')
     ]!;
     expect(customInspect.call(client)).toBe(client.toString());
+
+    // Binary ZIP certificate download + 401 retry + 404 error
+    const zipBytes = await client.getBinary('/nginx/certificates/1/download');
+    expect(zipBytes.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    await expect(client.getBinary('/nginx/certificates/999/download')).rejects.toThrow(NpmApiError);
+
+    const fakeBinExpire = new FakeNpmServer({ expireTokenOnce: true });
+    const binClient = new NpmClient(baseInstance(), { fetchFn: fakeBinExpire.createFetch() });
+    const retryZip = await binClient.getBinary('/nginx/certificates/1/download');
+    expect(retryZip.length).toBeGreaterThan(20);
+    await client.close();
   });
 
   it('REQ-005 completes RFC 6238 TOTP 2FA and Cloudflare Access Service Token headers', async () => {
@@ -67,13 +79,11 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
     expect(decodeBase32('JBSWY3DPEHPK3PXP').toString('hex')).toBe('48656c6c6f21deadbeef');
     expect(() => decodeBase32('')).toThrow(/empty/i);
     expect(() => decodeBase32('INVALID!')).toThrow(/Invalid base32/);
-    // Official RFC 6238 SHA-1 test vectors (ASCII "12345678901234567890")
     const rfcSecret = 'GEZD GNBV-GY3T QOJQ GEZD GNBV GY3T QOJQ=';
     expect(generateTotpCode(rfcSecret, 59_000)).toBe('287082');
     expect(generateTotpCode(rfcSecret, 1_111_111_109_000)).toBe('081804');
     expect(generateTotpCode(totpSecret, 59_000)).toMatch(/^\d{6}$/);
 
-    // Circuit breaker default threshold (3) & exact error detail
     const defaultCb = new InstanceCircuitBreaker();
     defaultCb.recordFailure();
     defaultCb.recordFailure();
@@ -98,10 +108,8 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
     const v = await client.getVersion();
     expect(v).toEqual({ major: 2, minor: 17, revision: 1 });
     expect(fake.twoFactorCalls).toBe(1);
-    // Cached version avoids extra GET /
     expect(await client.getVersion()).toEqual(v);
 
-    // Missing TOTP secret fails fast
     const noTotpClient = new NpmClient(
       baseInstance({ cfAccessClientId: 'cf-id-1', cfAccessClientSecret: 'cf-sec-1' }),
       { fetchFn: fake.createFetch() }
@@ -109,21 +117,25 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
     await expect(noTotpClient.get('/nginx/proxy-hosts/1')).rejects.toThrow(NpmAuthError);
   });
 
-  it('REQ-005 validates SHA-256 TOFU certificate pinning and auth/API/transport error handling', async () => {
+  it('REQ-005 & REQ-030 validates SHA-256 TOFU pinning, non-JSON login errors, and transport handling', async () => {
     const pin = 'ab'.repeat(32);
     const matchingCert = { fingerprint256: 'AB:'.repeat(31) + 'AB' } as tls.PeerCertificate;
     const wrongCert = { fingerprint256: 'CD:'.repeat(31) + 'CD' } as tls.PeerCertificate;
     expect(verifyCertPin(matchingCert, pin)).toBeUndefined();
     expect(verifyCertPin(wrongCert, pin)).toBeInstanceOf(NpmSecurityError);
+    expect(verifyCertPin({} as tls.PeerCertificate, pin)).toBeInstanceOf(NpmSecurityError);
 
-    // Bad credentials -> NpmAuthError
     const fake = new FakeNpmServer();
     const badCreds = new NpmClient(baseInstance({ password: 'wrong' }), {
       fetchFn: fake.createFetch(),
     });
     await expect(badCreds.get('/nginx/proxy-hosts/1')).rejects.toThrow(NpmAuthError);
 
-    // Non-401 login 500 & missing token field
+    const nonJsonAuth = new NpmClient(baseInstance(), {
+      fetchFn: async () => new Response('<html>502 Bad Gateway</html>', { status: 200 }),
+    });
+    await expect(nonJsonAuth.get('/x')).rejects.toThrow(NpmAuthError);
+
     const server500 = new NpmClient(baseInstance(), {
       fetchFn: async () => new Response('err', { status: 500 }),
     });
@@ -134,14 +146,10 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
     });
     await expect(noToken.get('/x')).rejects.toThrow(NpmAuthError);
 
-    // API 404 & DELETE & POST & plain-text response
     const client = new NpmClient(baseInstance(), { fetchFn: fake.createFetch() });
     await expect(client.get('/nginx/proxy-hosts/999')).rejects.toThrow(NpmApiError);
     expect(await client.delete('/nginx/proxy-hosts/1')).toBe(true);
 
-    // Timeout, NpmSecurityError rethrow, non-Error throw, empty/plain-text API responses, default token expiry, and TLS dispatcher
-    const defaultBreaker = new InstanceCircuitBreaker();
-    expect(defaultBreaker.getState()).toBe('CLOSED');
     expect(new NpmTransportError('gw', 'GW', 502).status).toBe(502);
 
     const tmpCaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-npm-ca-'));
@@ -189,6 +197,15 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
     });
     await expect(secThrowClient.get('/x')).rejects.toThrow(NpmSecurityError);
 
+    const wrappedSecClient = new NpmClient(baseInstance(), {
+      fetchFn: async () => {
+        const outer = new Error('fetch failed');
+        (outer as { cause?: unknown }).cause = new NpmSecurityError('pin fail', 'TLS_PIN_MISMATCH');
+        throw outer;
+      },
+    });
+    await expect(wrappedSecClient.get('/x')).rejects.toThrow(NpmSecurityError);
+
     const nonErrClient = new NpmClient(baseInstance(), {
       fetchFn: async () => {
         // eslint-disable-next-line @typescript-eslint/only-throw-error
@@ -228,21 +245,19 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
     expect(breaker.getConsecutiveFailures()).toBe(3);
     await expect(client.get('/nginx/proxy-hosts/1')).rejects.toThrow(/Circuit breaker OPEN/);
 
-    // Advance clock to HALF_OPEN, fail once -> back to OPEN
     clock += 10_000;
     expect(breaker.getState()).toBe('HALF_OPEN');
     breaker.recordFailure();
     expect(breaker.getState()).toBe('OPEN');
 
-    // Advance again -> HALF_OPEN -> live request succeeds -> CLOSED
     clock += 10_000;
     const host = await client.get<Record<string, unknown>>('/nginx/proxy-hosts/1');
     expect(host.id).toBe(1);
     expect(breaker.getState()).toBe('CLOSED');
   });
 
-  it("REQ-007 adapts Let's Encrypt payloads (<2.13 vs >=2.13) and serializes PUT read-merge-write", async () => {
-    expect(parseNpmVersionResponse(null)).toEqual({ major: 2, minor: 17, revision: 0 });
+  it("REQ-007, REQ-035 & REQ-036 adapts Let's Encrypt payloads, sanitizes rollback POST, and serializes PUT merge", async () => {
+    expect(parseNpmVersionResponse(null)).toEqual({ major: 2, minor: 13, revision: 0 });
     expect(parseNpmVersionResponse({ version: { major: 2, minor: 12, revision: 6 } })).toEqual({
       major: 2,
       minor: 12,
@@ -252,14 +267,12 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
     expect(supportsNativeRestLogs({ major: 2, minor: 17, revision: 1 })).toBe(true);
     expect(supportsNativeRestLogs({ major: 2, minor: 16, revision: 0 })).toBe(false);
 
-    // NPM >= 2.13 omits letsencrypt_email / letsencrypt_agree
     const leModern = buildLetsEncryptPayload(
       { major: 2, minor: 17, revision: 1 },
       { domainNames: ['app.example.com'], email: 'admin@example.com' }
     );
     expect((leModern.meta as Record<string, unknown>).letsencrypt_email).toBeUndefined();
 
-    // NPM < 2.13 requires email and includes legacy fields
     const leLegacy = buildLetsEncryptPayload(
       { major: 2, minor: 12, revision: 6 },
       { domainNames: ['app.example.com'], email: 'admin@example.com' }
@@ -273,7 +286,6 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
       )
     ).toThrow(NpmValidationError);
 
-    // DNS-01 & wildcard validation
     const leDns = buildLetsEncryptPayload(
       { major: 2, minor: 17, revision: 1 },
       {
@@ -322,6 +334,7 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
       {
         id: 9,
         name: 'old',
+        meta: { nginx_online: true },
         items: [{ id: 1, username: 'u', password: '' }],
         clients: [{ id: 2, address: '10.0.0.1', directive: 'allow' }],
       },
@@ -333,7 +346,28 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
       clients: [{ address: '10.0.0.1', directive: 'allow' }],
     });
 
-    // Serialized concurrent updateResourceMerged
+    // REQ-035: sanitizeCreatePayload strips id/created_on/owner_user_id/enabled/nginx_online for rollback POST
+    const cleanCreate = sanitizeCreatePayload('proxy-hosts', {
+      id: 1,
+      created_on: '2026-01-01',
+      owner_user_id: 1,
+      enabled: true,
+      domain_names: ['a.example.com'],
+      forward_scheme: 'http',
+      forward_host: '10.0.0.5',
+      forward_port: 8080,
+      meta: { nginx_online: true, nginx_err: '', keep: 'yes' },
+    });
+    expect(cleanCreate).toEqual({
+      domain_names: ['a.example.com'],
+      forward_scheme: 'http',
+      forward_host: '10.0.0.5',
+      forward_port: 8080,
+      meta: { keep: 'yes' },
+    });
+    expect(mergeUpdatePayload('proxy-hosts', { meta: 'invalid' }, {}).meta).toEqual({});
+
+    // Serialized concurrent updateResourceMerged (including access-lists ?expand=items,clients)
     const fake = new FakeNpmServer();
     const mutex = new ResourceUpdateMutex();
     const client = new NpmClient(baseInstance(), {
@@ -351,5 +385,15 @@ describe('REQ-005, REQ-006 & REQ-007: Adaptive NpmClient, Circuit Breaker, TOTP 
     expect(r1.forward_port).toBe(9001);
     expect(r2.forward_port).toBe(9001);
     expect(r2.caching_enabled).toBe(true);
+
+    const alUpdated = await client.updateResourceMerged<Record<string, unknown>>(
+      'access-lists',
+      1,
+      {
+        name: 'Renamed Ops',
+      }
+    );
+    expect(alUpdated.name).toBe('Renamed Ops');
+    expect((alUpdated.clients as unknown[]).length).toBe(1);
   });
 });

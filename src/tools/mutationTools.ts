@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Tecno Consultores
 
+import * as crypto from 'node:crypto';
+import * as path from 'node:path';
 import { z } from 'zod';
-import { buildLetsEncryptPayload, type MutableResourceKind } from '../client/versionCompat.js';
+import {
+  buildLetsEncryptPayload,
+  sanitizeCreatePayload,
+  type MutableResourceKind,
+} from '../client/versionCompat.js';
+import { resolveConfinedOutputPath, writeAtomicFile0600 } from '../security/fileGuard.js';
 import {
   assertAccountMutationAllowed,
   assertAdvancedConfigAllowed,
   assertCertExportAllowed,
+  assertIncomingProtectedDomainsClear,
   assertNotSelfAccount,
   assertNotTokenOracle,
   assertProtectedDependentsClear,
   assertProtectedDomainsClear,
+  assertStreamTargetClear,
   assertWriteGates,
   GuardrailRefusalError,
   type DependencyKind,
@@ -18,6 +27,7 @@ import {
 } from '../security/guardrails.js';
 import {
   validateDomainNames,
+  validateForwardDomainName,
   validateForwardScheme,
   validateHostOrIp,
   validateIpOrCidr,
@@ -26,15 +36,18 @@ import {
   validatePositiveId,
   validateRedirectCode,
   validateSettingId,
+  validateStrictUserId,
 } from '../security/validators.js';
 import { WRITE_DESTRUCTIVE, WRITE_SAFE } from '../server/toolProfiles.js';
 import { createProxyHostWithLetsEncrypt } from '../services/diagnose.js';
-import { executeWithRollback, type HybridSafeModePlanner } from '../services/safeMode.js';
-import type { ToolRuntimeContext, ToolSpec } from './readTools.js';
-
-export interface MutationToolContext extends ToolRuntimeContext {
-  readonly planner: HybridSafeModePlanner;
-}
+import {
+  computeSnapshotSha256,
+  executeWithRollback,
+  type HybridSafeModePlanner,
+  type PlanApprovalInput,
+  type SignedDestructivePlan,
+} from '../services/safeMode.js';
+import type { ToolExecutionOutput, ToolRuntimeContext, ToolSpec } from './readTools.js';
 
 const instanceOpt = {
   instance: z.string().min(1).optional(),
@@ -98,6 +111,12 @@ function buildProxyCreatePayload(
 ): Record<string, unknown> {
   const client = ctx.getClient(args.instance as string | undefined);
   const domains = validateDomainNames(args.domain_names as string[]);
+  assertIncomingProtectedDomainsClear(
+    ctx.runtime,
+    client.config,
+    domains,
+    'POST /nginx/proxy-hosts'
+  );
   const scheme = validateForwardScheme(args.forward_scheme as string);
   const host = validateHostOrIp(args.forward_host as string, 'forward_host');
   const port = validatePort(args.forward_port as number, 'forward_port');
@@ -117,13 +136,39 @@ function buildProxyCreatePayload(
   };
 }
 
+function validateProxyUpdateFields(
+  ctx: ToolRuntimeContext,
+  client: ReturnType<ToolRuntimeContext['getClient']>,
+  id: number,
+  updates: Record<string, unknown>
+): void {
+  if (Array.isArray(updates.domain_names)) {
+    const domains = validateDomainNames(updates.domain_names as string[]);
+    assertIncomingProtectedDomainsClear(
+      ctx.runtime,
+      client.config,
+      domains,
+      `PUT /nginx/proxy-hosts/${id}`
+    );
+  }
+  if (typeof updates.forward_scheme === 'string') {
+    validateForwardScheme(updates.forward_scheme);
+  }
+  if (typeof updates.forward_host === 'string') {
+    validateHostOrIp(updates.forward_host, 'forward_host');
+  }
+  if (typeof updates.forward_port === 'number') {
+    validatePort(updates.forward_port, 'forward_port');
+  }
+}
+
 function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
   return [
     {
       name: 'npm_create_proxy_host',
       title: 'Create Proxy Host',
       description:
-        'Create an NPM proxy host with secure instance defaults, dry_run preview, and advanced_config latch.',
+        'Create an NPM proxy host with S1 protection, secure instance defaults, dry_run preview, and advanced_config latch.',
       group: 'proxy-ops',
       annotations: WRITE_SAFE,
       inputSchema: {
@@ -164,7 +209,7 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       name: 'npm_update_proxy_host',
       title: 'Update Proxy Host',
       description:
-        'Update an NPM proxy host using S1 live-state check, serialized PUT merge mutex, dry_run preview, and rollback on failure.',
+        'Update an NPM proxy host using S1 live+incoming domain checks, serialized PUT merge mutex, dry_run preview, and rollback on failure.',
       group: 'proxy-ops',
       annotations: WRITE_SAFE,
       inputSchema: {
@@ -184,6 +229,7 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
             : undefined
         );
         const client = ctx.getClient(args.instance as string | undefined);
+        validateProxyUpdateFields(ctx, client, id, updates);
         const live = await assertProtectedDomainsClear(client, ctx.runtime, 'proxy-hosts', id);
         if (args.dry_run === true) {
           return {
@@ -211,7 +257,7 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       name: 'npm_create_proxy_host_with_letsencrypt',
       title: "Create HTTPS Proxy Host with Let's Encrypt",
       description:
-        "One-shot Let's Encrypt certificate (HTTP-01 or DNS-01) + HTTPS-forced proxy host creation with dry_run and timeout recovery.",
+        "One-shot Let's Encrypt certificate (HTTP-01 or DNS-01) + HTTPS-forced proxy host creation with S1 protection, dry_run, and timeout recovery.",
       group: 'proxy-ops',
       annotations: WRITE_SAFE,
       inputSchema: {
@@ -233,7 +279,8 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
     {
       name: 'npm_enable_host',
       title: 'Enable NPM Host or Stream',
-      description: 'Re-enable a disabled proxy, redirection, dead host, or stream.',
+      description:
+        'Re-enable a disabled proxy, redirection, dead host, or stream with S1 protection.',
       group: 'proxy-ops',
       annotations: WRITE_SAFE,
       inputSchema: {
@@ -245,6 +292,7 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
         const id = validatePositiveId(args.id as number, 'id');
         const family = args.family as HostFamily;
         const client = assertMutationAuthorized(ctx, args.instance as string | undefined);
+        await assertProtectedDomainsClear(client, ctx.runtime, family, id);
         await client.post(`/nginx/${family}/${id}/enable`);
         return { summary: `Enabled ${family}/${id}.`, data: { family, id, enabled: true } };
       },
@@ -253,7 +301,7 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       name: 'npm_upsert_redirection_host',
       title: 'Create or Update Redirection Host',
       description:
-        'Create (omit id) or update (provide id) an NPM redirection host with S1 protection and dry_run.',
+        'Create (omit id) or partially update (provide id) an NPM redirection host with S1 protection and dry_run.',
       group: 'proxy-ops',
       annotations: WRITE_SAFE,
       inputSchema: {
@@ -275,7 +323,8 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
     {
       name: 'npm_upsert_dead_host',
       title: 'Create or Update 404 Dead Host',
-      description: 'Create or update an NPM 404 dead host with S1 protection and dry_run.',
+      description:
+        'Create or partially update an NPM 404 dead host with S1 protection and dry_run.',
       group: 'proxy-ops',
       annotations: WRITE_SAFE,
       inputSchema: {
@@ -293,7 +342,7 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       name: 'npm_upsert_stream',
       title: 'Create or Update TCP/UDP Stream',
       description:
-        'Create or update an NPM L4 TCP/UDP stream with protocol validation and dry_run.',
+        'Create or partially update an NPM L4 TCP/UDP stream with S1 and protocol validation and dry_run.',
       group: 'proxy-ops',
       annotations: WRITE_SAFE,
       inputSchema: {
@@ -313,7 +362,7 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       name: 'npm_upsert_access_list',
       title: 'Create or Update Access List',
       description:
-        'Create or update an NPM access list with IP/CIDR validation, S1 protected dependent scan, and dry_run.',
+        'Create or partially update an NPM access list with IP/CIDR validation, S1 protected dependent scan, and dry_run.',
       group: 'proxy-ops',
       annotations: WRITE_SAFE,
       inputSchema: {
@@ -334,35 +383,58 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
   ];
 }
 
+const REDIR_OPTIONAL_FIELDS = [
+  'preserve_path',
+  'certificate_id',
+  'ssl_forced',
+  'block_exploits',
+  'advanced_config',
+] as const;
+
 async function executeRedirectionUpsert(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
-  validateDomainNames(args.domain_names as string[]);
+  const domains = validateDomainNames(args.domain_names as string[]);
   validateRedirectCode(args.forward_http_code as number);
+  const forwardDomain = validateForwardDomainName(args.forward_domain_name as string);
   assertAdvancedConfigAllowed(ctx.runtime, args.advanced_config as string | undefined);
-  const payload = {
-    domain_names: args.domain_names,
+  const client = ctx.getClient(args.instance as string | undefined);
+  assertIncomingProtectedDomainsClear(ctx.runtime, client.config, domains, 'redirection-hosts');
+  const isUpdate = args.id !== undefined;
+  const base: Record<string, unknown> = {
+    domain_names: domains,
     forward_http_code: args.forward_http_code,
     forward_scheme: args.forward_scheme,
-    forward_domain_name: args.forward_domain_name,
-    preserve_path: args.preserve_path !== false,
-    certificate_id: (args.certificate_id as number | undefined) ?? 0,
-    ssl_forced: args.ssl_forced === true,
-    block_exploits: args.block_exploits !== false,
-    advanced_config: typeof args.advanced_config === 'string' ? args.advanced_config : '',
-    meta: {},
+    forward_domain_name: forwardDomain,
+    ...pickDefinedFields(args, REDIR_OPTIONAL_FIELDS),
   };
+  const payload = isUpdate
+    ? base
+    : {
+        preserve_path: true,
+        certificate_id: 0,
+        ssl_forced: false,
+        block_exploits: true,
+        advanced_config: '',
+        meta: {},
+        ...base,
+      };
   return finishResourceUpsert(ctx, 'redirection-hosts', args, payload);
 }
 
+const DEAD_OPTIONAL_FIELDS = ['certificate_id', 'ssl_forced', 'advanced_config'] as const;
+
 async function executeDeadHostUpsert(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
-  validateDomainNames(args.domain_names as string[]);
+  const domains = validateDomainNames(args.domain_names as string[]);
   assertAdvancedConfigAllowed(ctx.runtime, args.advanced_config as string | undefined);
-  const payload = {
-    domain_names: args.domain_names,
-    certificate_id: (args.certificate_id as number | undefined) ?? 0,
-    ssl_forced: args.ssl_forced === true,
-    advanced_config: typeof args.advanced_config === 'string' ? args.advanced_config : '',
-    meta: {},
+  const client = ctx.getClient(args.instance as string | undefined);
+  assertIncomingProtectedDomainsClear(ctx.runtime, client.config, domains, 'dead-hosts');
+  const isUpdate = args.id !== undefined;
+  const base: Record<string, unknown> = {
+    domain_names: domains,
+    ...pickDefinedFields(args, DEAD_OPTIONAL_FIELDS),
   };
+  const payload = isUpdate
+    ? base
+    : { certificate_id: 0, ssl_forced: false, advanced_config: '', meta: {}, ...base };
   return finishResourceUpsert(ctx, 'dead-hosts', args, payload);
 }
 
@@ -377,31 +449,36 @@ async function executeStreamUpsert(ctx: ToolRuntimeContext, args: Record<string,
       remedy: 'Enable tcp_forwarding and/or udp_forwarding.',
     });
   }
-  const payload = {
+  const client = ctx.getClient(args.instance as string | undefined);
+  assertStreamTargetClear(ctx.runtime, client.config, args.forwarding_host, 'streams');
+  const isUpdate = args.id !== undefined;
+  const base: Record<string, unknown> = {
     incoming_port: args.incoming_port,
     forwarding_host: args.forwarding_host,
     forwarding_port: args.forwarding_port,
     tcp_forwarding: args.tcp_forwarding,
     udp_forwarding: args.udp_forwarding,
-    certificate_id: (args.certificate_id as number | undefined) ?? 0,
-    meta: {},
+    ...pickDefinedFields(args, ['certificate_id']),
   };
+  const payload = isUpdate ? base : { certificate_id: 0, meta: {}, ...base };
   return finishResourceUpsert(ctx, 'streams', args, payload);
 }
 
+const ACCESS_LIST_OPTIONAL_FIELDS = ['satisfy_any', 'pass_auth', 'items', 'clients'] as const;
+
 async function executeAccessListUpsert(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
-  const clients =
-    (args.clients as { address: string; directive: 'allow' | 'deny' }[] | undefined) ?? [];
-  for (const c of clients) {
+  const clients = args.clients as { address: string; directive: 'allow' | 'deny' }[] | undefined;
+  for (const c of clients ?? []) {
     validateIpOrCidr(c.address);
   }
-  const payload = {
+  const isUpdate = args.id !== undefined;
+  const base: Record<string, unknown> = {
     name: args.name,
-    satisfy_any: args.satisfy_any === true,
-    pass_auth: args.pass_auth === true,
-    items: (args.items as unknown[] | undefined) ?? [],
-    clients,
+    ...pickDefinedFields(args, ACCESS_LIST_OPTIONAL_FIELDS),
   };
+  const payload = isUpdate
+    ? base
+    : { satisfy_any: false, pass_auth: false, items: [], clients: [], ...base };
   const id = args.id as number | undefined;
   const client = ctx.getClient(args.instance as string | undefined);
   if (id !== undefined) {
@@ -432,7 +509,7 @@ function pickOptionalLeArgs(args: Record<string, unknown>) {
 async function executeCreateProxyWithLeTool(
   ctx: ToolRuntimeContext,
   args: Record<string, unknown>
-) {
+): Promise<ToolExecutionOutput> {
   const res = await createProxyHostWithLetsEncrypt(
     ctx.getClient(args.instance as string | undefined),
     ctx.runtime,
@@ -441,15 +518,30 @@ async function executeCreateProxyWithLeTool(
       forwardScheme: args.forward_scheme as 'http' | 'https',
       forwardHost: args.forward_host as string,
       forwardPort: args.forward_port as number,
+      ...(ctx.principalHasMutate !== undefined
+        ? { principalHasMutate: ctx.principalHasMutate }
+        : {}),
       ...pickOptionalLeArgs(args),
     }
   );
-  const isDry = args.dry_run === true;
+  if (args.dry_run === true) {
+    return {
+      status: 'DRY_RUN',
+      summary: "Dry-run preview for Let's Encrypt + proxy host.",
+      data: res,
+    };
+  }
+  if (res.ok === false) {
+    return {
+      ok: false,
+      status: 'ERROR',
+      summary: `Let's Encrypt proxy host workflow failed at ${String(res.failed_step)}.`,
+      data: res,
+    };
+  }
   return {
-    status: isDry ? ('DRY_RUN' as const) : ('OK' as const),
-    summary: isDry
-      ? "Dry-run preview for Let's Encrypt + proxy host."
-      : "Completed Let's Encrypt proxy host workflow.",
+    status: 'OK',
+    summary: "Completed Let's Encrypt proxy host workflow.",
     data: res,
   };
 }
@@ -459,7 +551,7 @@ async function applyUpsertWrite(
   resource: MutableResourceKind,
   id: number | undefined,
   payload: Record<string, unknown>
-) {
+): Promise<ToolExecutionOutput> {
   const res =
     id !== undefined
       ? await client.updateResourceMerged<Record<string, unknown>>(resource, id, payload)
@@ -475,11 +567,7 @@ async function finishResourceUpsert(
   resource: MutableResourceKind,
   args: Record<string, unknown>,
   payload: Record<string, unknown>
-): Promise<{
-  readonly status?: 'OK' | 'DRY_RUN';
-  readonly summary: string;
-  readonly data: Record<string, unknown>;
-}> {
+): Promise<ToolExecutionOutput> {
   const id = args.id as number | undefined;
   const client = ctx.getClient(args.instance as string | undefined);
   if (id !== undefined && resource !== 'access-lists') {
@@ -513,6 +601,34 @@ async function executeRequestCertTool(ctx: ToolRuntimeContext, args: Record<stri
   assertMutationAuthorized(ctx, args.instance as string | undefined);
   const cert = await client.post<Record<string, unknown>>('/nginx/certificates', payload);
   return { summary: `Requested certificate ${String(cert.id)}.`, data: { certificate: cert } };
+}
+
+async function executeDownloadCertTool(
+  ctx: ToolRuntimeContext,
+  args: Record<string, unknown>
+): Promise<ToolExecutionOutput> {
+  assertCertExportAllowed(ctx.runtime);
+  const client = assertMutationAuthorized(ctx, args.instance as string | undefined);
+  const id = validatePositiveId(args.id as number, 'id');
+  const requestedDir = typeof args.output_dir === 'string' ? args.output_dir : '.';
+  const targetDir = resolveConfinedOutputPath({
+    outputDir: ctx.runtime.outputDir,
+    requestedPath: requestedDir,
+    allowBaseItself: true,
+    createBase: true,
+  });
+  const zipPath = resolveConfinedOutputPath({
+    outputDir: ctx.runtime.outputDir,
+    requestedPath: path.join(targetDir, `certificate-${id}.zip`),
+    createBase: true,
+  });
+  const zipBytes = await client.getBinary(`/nginx/certificates/${id}/download`);
+  writeAtomicFile0600(zipPath, zipBytes);
+  const sha256 = crypto.createHash('sha256').update(zipBytes).digest('hex');
+  return {
+    summary: `Exported certificate bundle ${id} (0600) to ${zipPath}.`,
+    data: { id, path: zipPath, sha256, bytes: zipBytes.byteLength },
+  };
 }
 
 function buildTlsOpsTools(): ToolSpec[] {
@@ -574,20 +690,15 @@ function buildTlsOpsTools(): ToolSpec[] {
       name: 'npm_download_certificate',
       title: 'Download Certificate Bundle (Latched S8)',
       description:
-        'Download certificate metadata/export. Latched off by default via S8 (NPM_ALLOW_CERT_EXPORT=false) because it exposes private keys.',
+        'Download certificate ZIP bundle to 0600 file inside NPM_OUTPUT_DIR (returns path + SHA-256 only). Latched off by default via S8 (NPM_ALLOW_CERT_EXPORT=false).',
       group: 'tls-ops',
       annotations: WRITE_DESTRUCTIVE,
-      inputSchema: { ...instanceOpt, id: z.number().int().min(1) },
-      execute: async (ctx, args) => {
-        assertCertExportAllowed(ctx.runtime);
-        const id = validatePositiveId(args.id as number, 'id');
-        const client = ctx.getClient(args.instance as string | undefined);
-        const bundle = await client.get<unknown>(`/nginx/certificates/${id}/download`);
-        return {
-          summary: `Exported certificate bundle ${id}.`,
-          data: { id, exported: Boolean(bundle) },
-        };
+      inputSchema: {
+        ...instanceOpt,
+        id: z.number().int().min(1),
+        output_dir: z.string().min(1).optional(),
       },
+      execute: async (ctx, args) => executeDownloadCertTool(ctx, args),
     },
   ];
 }
@@ -600,6 +711,14 @@ const PLAN_RESOURCE_PATHS = new Set([
   '/nginx/certificates',
   '/nginx/access-lists',
 ]);
+const NON_DISABLEABLE_PATHS = new Set(['/nginx/certificates', '/nginx/access-lists']);
+const ROLLBACK_RECREATABLE_MAP: Readonly<Record<string, MutableResourceKind>> = {
+  '/nginx/proxy-hosts': 'proxy-hosts',
+  '/nginx/redirection-hosts': 'redirection-hosts',
+  '/nginx/dead-hosts': 'dead-hosts',
+  '/nginx/streams': 'streams',
+  '/nginx/access-lists': 'access-lists',
+};
 
 async function inspectDestructiveTarget(
   ctx: ToolRuntimeContext,
@@ -611,10 +730,21 @@ async function inspectDestructiveTarget(
   if (resourcePath === '/nginx/certificates' || resourcePath === '/nginx/access-lists') {
     const depKind = resourcePath.slice('/nginx/'.length) as DependencyKind;
     await assertProtectedDependentsClear(client, ctx.runtime, depKind, targetId);
-    return client.get<Record<string, unknown>>(`${resourcePath}/${targetId}`);
+    const query = resourcePath === '/nginx/access-lists' ? { expand: 'items,clients' } : undefined;
+    return client.get<Record<string, unknown>>(`${resourcePath}/${targetId}`, query);
   }
   const family = resourcePath.slice('/nginx/'.length) as HostFamily;
   return assertProtectedDomainsClear(client, ctx.runtime, family, targetId);
+}
+
+function assertPlanActionSupported(action: string, resourcePath: string): void {
+  if (action === 'disable' && NON_DISABLEABLE_PATHS.has(resourcePath)) {
+    throw new GuardrailRefusalError({
+      control: 'UNSUPPORTED_DISABLE',
+      message: `Nginx Proxy Manager does not support "disable" on ${resourcePath}; only "delete" is available.`,
+      remedy: 'Use action="delete" or target a host/stream family for disable.',
+    });
+  }
 }
 
 function buildDestructivePlannerTools(planner: HybridSafeModePlanner): ToolSpec[] {
@@ -641,7 +771,9 @@ function buildDestructivePlannerTools(planner: HybridSafeModePlanner): ToolSpec[
       },
       execute: async (ctx, args) => {
         const resourcePath = args.resource_path as string;
+        const action = args.action as string;
         assertNotTokenOracle(resourcePath);
+        assertPlanActionSupported(action, resourcePath);
         const targetId = validatePositiveId(args.target_id as number, 'target_id');
         const client = assertMutationAuthorized(ctx, args.instance as string | undefined);
         const snapshot = await inspectDestructiveTarget(
@@ -652,7 +784,7 @@ function buildDestructivePlannerTools(planner: HybridSafeModePlanner): ToolSpec[
         );
         const plan = planner.createPlan({
           instanceId: client.config.id,
-          action: args.action as string,
+          action,
           resourcePath,
           targetId,
           previewSnapshot: snapshot,
@@ -667,7 +799,7 @@ function buildDestructivePlannerTools(planner: HybridSafeModePlanner): ToolSpec[
       name: 'npm_apply_planned_change',
       title: 'Apply Signed Destructive Plan (Hybrid Safe Mode)',
       description:
-        'Verify HMAC signature, TTL <= 300s, single-use nonce, and adaptive approval before executing delete/disable with logical rollback on failure.',
+        'Verify HMAC signature, TTL <= 300s, single-use nonce, live snapshot drift, and adaptive approval (including MCP elicitation when supported) before executing delete/disable with sanitized rollback on failure.',
       group: 'full',
       annotations: WRITE_DESTRUCTIVE,
       inputSchema: {
@@ -681,7 +813,7 @@ function buildDestructivePlannerTools(planner: HybridSafeModePlanner): ToolSpec[
       name: 'npm_manage_account_or_setting',
       title: 'Manage Account or Setting (Latched S6/S7)',
       description:
-        'Update an NPM user or global setting. Protected by S6 (/users+/settings latch) and non-overridable S7 self-account protection.',
+        'Update an NPM user (strict integer ID) or global setting. Protected by S6 (/users+/settings latch) and non-overridable S7 self-account protection.',
       group: 'full',
       annotations: WRITE_DESTRUCTIVE,
       inputSchema: {
@@ -696,14 +828,53 @@ function buildDestructivePlannerTools(planner: HybridSafeModePlanner): ToolSpec[
   ];
 }
 
-function buildPlanApprovalInput(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
+async function tryElicitApproval(
+  ctx: ToolRuntimeContext,
+  plan: SignedDestructivePlan
+): Promise<boolean | null> {
+  if (!ctx.elicitApproval) {
+    return null;
+  }
+  const prompt = `Approve destructive NPM change: ${plan.action} ${plan.resourcePath}/${plan.targetId} on instance "${plan.instanceId}" (plan ${plan.planId})?`;
+  return ctx.elicitApproval(prompt);
+}
+
+function shouldUseCodeOnlyPath(
+  mode: ToolRuntimeContext['runtime']['approvalMode'],
+  args: Record<string, unknown>
+): boolean {
+  return mode === 'code-only' || (mode === 'auto' && typeof args.approval_code === 'string');
+}
+
+async function resolveExplicitApproval(
+  ctx: ToolRuntimeContext,
+  plan: SignedDestructivePlan,
+  args: Record<string, unknown>
+): Promise<boolean | undefined> {
+  const mode = ctx.runtime.approvalMode;
+  if (shouldUseCodeOnlyPath(mode, args)) {
+    return undefined;
+  }
+  const elicited = await tryElicitApproval(ctx, plan);
+  if (elicited !== null) {
+    return elicited;
+  }
+  return mode === 'auto' && args.explicit_approved === true;
+}
+
+async function buildPlanApprovalInput(
+  ctx: ToolRuntimeContext,
+  plan: SignedDestructivePlan,
+  liveSnapshot: Record<string, unknown>,
+  args: Record<string, unknown>
+): Promise<PlanApprovalInput> {
+  const explicitApproved = await resolveExplicitApproval(ctx, plan, args);
   return {
     approvalMode: ctx.runtime.approvalMode,
     nowMs: ctx.nowMs(),
+    liveSnapshotSha256: computeSnapshotSha256(liveSnapshot),
     ...(typeof args.approval_code === 'string' ? { approvalCode: args.approval_code } : {}),
-    ...(typeof args.explicit_approved === 'boolean'
-      ? { explicitApproved: args.explicit_approved }
-      : {}),
+    ...(explicitApproved !== undefined ? { explicitApproved } : {}),
   };
 }
 
@@ -721,38 +892,69 @@ async function executeApplyPlannedTool(
     });
   }
   const client = assertMutationAuthorized(ctx, plan.instanceId);
-  planner.verifyAndConsume(plan, buildPlanApprovalInput(ctx, args));
-  const receipt = await executeDestructivePlan(
-    client,
-    plan.action,
+  const liveSnapshot = await inspectDestructiveTarget(
+    ctx,
+    plan.instanceId,
     plan.resourcePath,
     plan.targetId
   );
+  const approvalInput = await buildPlanApprovalInput(ctx, plan, liveSnapshot, args);
+  planner.verifyAndConsume(plan, approvalInput);
+  const receipt = await executeDestructivePlan({
+    client,
+    action: plan.action,
+    resourcePath: plan.resourcePath,
+    targetId: plan.targetId,
+    liveSnapshot,
+  });
   return {
     summary: `Executed plan ${plan.planId}: ${plan.action} ${plan.resourcePath}/${plan.targetId} (applied=${receipt.applied}).`,
     data: receipt as unknown as Record<string, unknown>,
   };
 }
 
-async function executeDestructivePlan(
+async function rollbackDeletedResource(
   client: ReturnType<ToolRuntimeContext['getClient']>,
-  action: string,
   resourcePath: string,
-  targetId: number
-) {
-  const itemPath = `${resourcePath}/${targetId}`;
+  snap: Record<string, unknown>
+): Promise<void> {
+  const kind = ROLLBACK_RECREATABLE_MAP[resourcePath];
+  if (!kind) {
+    throw new Error(`Automatic recreate rollback is unsupported for ${resourcePath}.`);
+  }
+  await client.post(resourcePath, sanitizeCreatePayload(kind, snap));
+}
+
+async function executeDestructivePlan(opts: {
+  readonly client: ReturnType<ToolRuntimeContext['getClient']>;
+  readonly action: string;
+  readonly resourcePath: string;
+  readonly targetId: number;
+  readonly liveSnapshot: Record<string, unknown>;
+}) {
+  const itemPath = `${opts.resourcePath}/${opts.targetId}`;
   return executeWithRollback({
-    takeSnapshot: () => client.get<Record<string, unknown>>(itemPath),
+    takeSnapshot: () => Promise.resolve(opts.liveSnapshot),
     apply: async () =>
-      action === 'disable' ? client.post(`${itemPath}/disable`) : client.delete(itemPath),
+      opts.action === 'disable'
+        ? opts.client.post(`${itemPath}/disable`)
+        : opts.client.delete(itemPath),
     rollback: async (snap) => {
-      if (action === 'disable') {
-        await client.post(`${itemPath}/enable`);
+      if (opts.action === 'disable') {
+        await opts.client.post(`${itemPath}/enable`);
         return;
       }
-      await client.post(resourcePath, snap);
+      await rollbackDeletedResource(opts.client, opts.resourcePath, snap);
     },
   });
+}
+
+function resolveAccountOrSettingPath(target: 'setting' | 'user', rawId: number | string): string {
+  if (target === 'setting') {
+    return `/settings/${validateSettingId(String(rawId))}`;
+  }
+  const safeUserId = validateStrictUserId(rawId);
+  return `/users/${String(safeUserId)}`;
 }
 
 async function executeAccountOrSettingUpdate(
@@ -760,15 +962,13 @@ async function executeAccountOrSettingUpdate(
   args: Record<string, unknown>
 ) {
   const target = args.target as 'setting' | 'user';
-  const apiPath =
-    target === 'setting'
-      ? `/settings/${validateSettingId(String(args.id))}`
-      : `/users/${String(args.id)}`;
+  const rawId = args.id as number | string;
+  const apiPath = resolveAccountOrSettingPath(target, rawId);
   assertNotTokenOracle(apiPath);
   assertAccountMutationAllowed(ctx.runtime, apiPath);
   const client = ctx.getClient(args.instance as string | undefined);
   if (target === 'user') {
-    await assertNotSelfAccount(client, args.id as number | string);
+    await assertNotSelfAccount(client, rawId);
   }
   if (args.dry_run === true) {
     return {

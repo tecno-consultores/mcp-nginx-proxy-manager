@@ -29,39 +29,58 @@ export interface LocalLogSourceEntry {
   readonly size_bytes: number;
 }
 
-function resolveLogDir(logDir: string | undefined): string {
-  if (!logDir || logDir.trim() === '') {
-    throw new NpmConfigError('NPM log_dir is not configured for this instance.');
-  }
-  const resolved = path.resolve(logDir);
-  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+function lstatLogDir(resolved: string): fs.Stats {
+  try {
+    return fs.lstatSync(resolved);
+  } catch {
     throw new NpmConfigError(`Configured log_dir does not exist: ${resolved}`);
   }
-  return fs.realpathSync(resolved);
 }
 
-function resolveSafeLogFile(
-  logDir: string,
-  hostId: number,
-  channel: 'access' | 'error',
-  maxBytes: number
-): string {
+function assertDirStats(stats: fs.Stats, resolved: string): void {
+  if (stats.isSymbolicLink()) {
+    throw new NpmSecurityError(`Refusing symlink log_dir: ${resolved}`, 'SYMLINK_BLOCKED');
+  }
+  if (!stats.isDirectory()) {
+    throw new NpmConfigError(`Configured log_dir is not a directory: ${resolved}`);
+  }
+}
+
+function resolveLogDir(logDir: string | undefined): string {
+  const trimmed = logDir?.trim() ?? '';
+  if (trimmed === '') {
+    throw new NpmConfigError('NPM log_dir is not configured for this instance.');
+  }
+  const resolved = path.resolve(trimmed);
+  assertDirStats(lstatLogDir(resolved), resolved);
+  return resolved;
+}
+
+function buildSafeLogPath(logDir: string, hostId: number, channel: 'access' | 'error'): string {
   const safeId = validatePositiveId(hostId, 'host_id');
-  const fileName = `proxy-host-${safeId}_${channel}.log`;
-  const target = path.join(logDir, fileName);
-  let stats: fs.Stats;
+  return path.join(logDir, `proxy-host-${safeId}_${channel}.log`);
+}
+
+async function openNoFollowLogHandle(target: string): Promise<fs.promises.FileHandle> {
+  const fileName = path.basename(target);
   try {
-    stats = fs.lstatSync(target);
-  } catch {
+    return await fs.promises.open(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP') {
+      throw new NpmSecurityError(`Refusing unsafe log file: ${fileName}`, 'SYMLINK_BLOCKED');
+    }
     throw new NpmConfigError(`Log file not found: ${fileName}`);
   }
-  if (stats.isSymbolicLink() || !stats.isFile()) {
+}
+
+function assertValidLogStats(stats: fs.Stats, fileName: string, maxBytes: number): void {
+  if (!stats.isFile()) {
     throw new NpmSecurityError(`Refusing unsafe log file: ${fileName}`, 'SYMLINK_BLOCKED');
   }
   if (stats.size > maxBytes) {
     throw new NpmValidationError(`Log file ${fileName} exceeds ${maxBytes} bytes cap.`);
   }
-  return target;
 }
 
 function countNewlines(buf: Buffer): number {
@@ -74,7 +93,11 @@ function countNewlines(buf: Buffer): number {
   return count;
 }
 
-function readTailBuffer(fd: number, fileSize: number, maxLines: number): string {
+async function readTailBufferAsync(
+  handle: fs.promises.FileHandle,
+  fileSize: number,
+  maxLines: number
+): Promise<string> {
   let offset = fileSize;
   let newlines = 0;
   const chunks: Buffer[] = [];
@@ -83,23 +106,72 @@ function readTailBuffer(fd: number, fileSize: number, maxLines: number): string 
     const readSize = Math.min(CHUNK_BYTES, offset);
     offset -= readSize;
     const buf = Buffer.alloc(readSize);
-    fs.readSync(fd, buf, 0, readSize, offset);
-    chunks.push(buf);
-    newlines += countNewlines(buf);
+    const { bytesRead } = await handle.read(buf, 0, readSize, offset);
+    const slice = buf.subarray(0, bytesRead);
+    chunks.push(slice);
+    newlines += countNewlines(slice);
   }
   chunks.reverse();
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function splitAndFilterLines(rawText: string, maxLines: number, search?: string): string[] {
-  const all = rawText
+function stripTrailingCr(raw: string): string {
+  return raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+}
+
+function pushRingLine(ring: string[], line: string, maxLines: number): void {
+  ring.push(line);
+  if (ring.length > maxLines) {
+    ring.shift();
+  }
+}
+
+function appendMatchingLines(
+  ring: string[],
+  rawLines: readonly string[],
+  needleLower: string,
+  maxLines: number
+): void {
+  for (const raw of rawLines) {
+    const line = stripTrailingCr(raw);
+    if (line.length > 0 && line.toLowerCase().includes(needleLower)) {
+      pushRingLine(ring, line, maxLines);
+    }
+  }
+}
+
+async function streamSearchTailAsync(
+  handle: fs.promises.FileHandle,
+  fileSize: number,
+  maxLines: number,
+  search: string
+): Promise<string[]> {
+  const needleLower = search.toLowerCase();
+  const ring: string[] = [];
+  let offset = 0;
+  let carry = '';
+  const buf = Buffer.alloc(CHUNK_BYTES);
+  while (offset < fileSize) {
+    const toRead = Math.min(CHUNK_BYTES, fileSize - offset);
+    const { bytesRead } = await handle.read(buf, 0, toRead, offset);
+    if (bytesRead === 0) {
+      break;
+    }
+    offset += bytesRead;
+    const parts = (carry + buf.subarray(0, bytesRead).toString('utf8')).split('\n');
+    carry = parts.pop() ?? '';
+    appendMatchingLines(ring, parts, needleLower, maxLines);
+  }
+  appendMatchingLines(ring, [carry], needleLower, maxLines);
+  return ring;
+}
+
+function splitTailLines(rawText: string, maxLines: number): string[] {
+  return rawText
     .replace(/\r\n/g, '\n')
     .split('\n')
-    .filter((line) => line.length > 0);
-  const filtered = search
-    ? all.filter((line) => line.toLowerCase().includes(search.toLowerCase()))
-    : all;
-  return filtered.slice(-maxLines);
+    .filter((line) => line.length > 0)
+    .slice(-maxLines);
 }
 
 function inspectLogEntry(dir: string, name: string): LocalLogSourceEntry | null {
@@ -132,30 +204,24 @@ export function listLocalLogFiles(logDir: string | undefined): LocalLogSourceEnt
   return entries;
 }
 
-export function readLocalProxyHostLogs(options: {
+export async function readLocalProxyHostLogs(options: {
   readonly logDir: string | undefined;
   readonly hostId: number;
   readonly channel: 'access' | 'error';
   readonly lines?: number;
   readonly search?: string;
   readonly maxBytes?: number;
-}): LocalLogTailResult {
+}): Promise<LocalLogTailResult> {
   const clampedLines = Math.min(Math.max(1, options.lines ?? 100), MAX_LOCAL_LOG_LINES);
   const dir = resolveLogDir(options.logDir);
-  const filePath = resolveSafeLogFile(
-    dir,
-    options.hostId,
-    options.channel,
-    options.maxBytes ?? MAX_LOCAL_LOG_BYTES
-  );
-  const fd = fs.openSync(filePath, 'r');
+  const filePath = buildSafeLogPath(dir, options.hostId, options.channel);
+  const handle = await openNoFollowLogHandle(filePath);
   try {
-    const { size } = fs.fstatSync(fd);
-    const raw =
-      options.search || size <= CHUNK_BYTES
-        ? fs.readFileSync(fd, 'utf8')
-        : readTailBuffer(fd, size, clampedLines);
-    const lines = splitAndFilterLines(raw, clampedLines, options.search);
+    const stats = await handle.stat();
+    assertValidLogStats(stats, path.basename(filePath), options.maxBytes ?? MAX_LOCAL_LOG_BYTES);
+    const lines = options.search
+      ? await streamSearchTailAsync(handle, stats.size, clampedLines, options.search)
+      : splitTailLines(await readTailBufferAsync(handle, stats.size, clampedLines), clampedLines);
     return {
       source: 'local_log_dir',
       host_id: options.hostId,
@@ -165,7 +231,7 @@ export function readLocalProxyHostLogs(options: {
       lines,
     };
   } finally {
-    fs.closeSync(fd);
+    await handle.close();
   }
 }
 
@@ -202,7 +268,10 @@ function isLegacyProxyLogQuery(query: AdaptiveLogTailQuery): query is AdaptiveLo
   );
 }
 
-function readLegacyLogFallback(client: NpmClient, query: AdaptiveLogTailQuery): LocalLogTailResult {
+async function readLegacyLogFallback(
+  client: NpmClient,
+  query: AdaptiveLogTailQuery
+): Promise<LocalLogTailResult> {
   if (!isLegacyProxyLogQuery(query)) {
     throw new NpmValidationError(
       'Local log_dir fallback on NPM < 2.17 supports type=host, host_type=proxy, host_id, and channel.'

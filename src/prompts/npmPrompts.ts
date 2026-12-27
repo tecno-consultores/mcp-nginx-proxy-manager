@@ -55,7 +55,8 @@ export function registerNpmPrompts(server: McpServer): void {
       },
     },
     (args) => {
-      const days = sanitizePromptArg(args.days, '30');
+      const rawDays = sanitizePromptArg(args.days, '30');
+      const days = /^\d+$/.test(rawDays) ? rawDays : '30';
       return userPromptMessage(
         `Run certificate renewal triage (window=${days}d):\n` +
           `1. Call npm_audit_expiring_certificates(days=${days}).\n` +
@@ -70,7 +71,7 @@ export function registerNpmPrompts(server: McpServer): void {
     {
       title: 'SOP: Security Posture & CVE Audit',
       description:
-        'Execute the 20-control security audit, CVE check, and optional SARIF 2.1.0 export.',
+        'Execute the 21-control security audit, CVE check, and optional SARIF 2.1.0 export.',
       argsSchema: {
         instance: z.string().optional().describe('Target NPM instance ID.'),
       },

@@ -23,11 +23,20 @@ import {
   verifyTlsDeployment,
 } from '../../src/services/diagnose.js';
 import { buildSarif210Report, exportComplianceSarif0600 } from '../../src/services/sarifExport.js';
-import { evaluateAuditSnapshot, runNpmSecurityAudit } from '../../src/services/securityAudit.js';
+import {
+  evaluateAuditSnapshot,
+  parseAuditSnapshotFromJson,
+  runNpmSecurityAudit,
+} from '../../src/services/securityAudit.js';
+import { PACKAGE_NAME, PACKAGE_VERSION } from '../../src/version.js';
 import { FakeNpmServer } from '../fakeNpmServer.js';
 
 const tempDirs: string[] = [];
 const PUBLIC_DNS = async () => [{ address: '104.21.10.5' }];
+const TEST_ED25519 = crypto.generateKeyPairSync('ed25519');
+const TEST_RSA_PUB_PEM = crypto
+  .generateKeyPairSync('rsa', { modulusLength: 2048 })
+  .publicKey.export({ type: 'spki', format: 'pem' });
 
 function makeTempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-npm-secops-'));
@@ -54,7 +63,7 @@ function makeClient(fake: FakeNpmServer, extraEnv: Record<string, string> = {}) 
   };
 }
 
-describe("REQ-015: SRE Diagnostics & One-Shot Let's Encrypt Workflow", () => {
+describe("REQ-015 & REQ-037: SRE Diagnostics, Metadata Probe Guard & One-Shot Let's Encrypt Workflow", () => {
   it('REQ-015 performs cross-resource domain lookup and expiring certificate audit with used_by', async () => {
     expect(domainMatchesList('a.sub.example.com', ['*.sub.example.com'])).toBe(true);
     expect(domainMatchesList('deep.a.sub.example.com', ['*.sub.example.com'], false)).toBe(false);
@@ -84,15 +93,52 @@ describe("REQ-015: SRE Diagnostics & One-Shot Let's Encrypt Workflow", () => {
     );
   });
 
-  it('REQ-015 verifies live TLS deployment against configured cert expiry across all outcomes', async () => {
+  it('REQ-015 & REQ-030 verifies live TLS deployment, validates port, and blocks cloud metadata/link-local targets', async () => {
     const fake = new FakeNpmServer();
     const { client } = makeClient(fake);
     const base = { certificateId: 1, domain: 'app.example.com', probeHost: '10.0.0.1' };
+
+    // REQ-030: Cloud metadata & link-local probe targets blocked; RFC 1918 LAN IPs allowed
+    await expect(
+      verifyTlsDeployment(client, {
+        ...base,
+        probeHost: '169.254.169.254',
+        probeFn: async () => ({ authorized: true }),
+      })
+    ).rejects.toThrow(NpmSecurityError);
+    await expect(
+      verifyTlsDeployment(client, {
+        ...base,
+        probeHost: 'fe80::1',
+        probeFn: async () => ({ authorized: true }),
+      })
+    ).rejects.toThrow(NpmSecurityError);
+    await expect(
+      verifyTlsDeployment(client, {
+        ...base,
+        probeHost: 'metadata.internal',
+        dnsLookupFn: async () => [{ address: '169.254.169.254' }],
+        probeFn: async () => ({ authorized: true }),
+      })
+    ).rejects.toThrow(NpmSecurityError);
+    await expect(
+      verifyTlsDeployment(client, {
+        ...base,
+        probeHost: 'unresolved.internal',
+        dnsLookupFn: async () => [],
+        probeFn: async () => ({ authorized: true }),
+      })
+    ).rejects.toThrow(NpmSecurityError);
+    await expect(
+      verifyTlsDeployment(client, { ...base, port: 0, probeFn: async () => ({ authorized: true }) })
+    ).rejects.toThrow(NpmValidationError);
 
     expect(
       (
         await verifyTlsDeployment(client, {
           ...base,
+          probeHost: 'lan-proxy.internal',
+          dnsLookupFn: async () => [{ address: '10.0.0.1' }],
           probeFn: async () => ({ authorized: true, validTo: '2026-12-30T00:00:00.000Z' }),
         })
       ).status
@@ -138,7 +184,13 @@ describe("REQ-015: SRE Diagnostics & One-Shot Let's Encrypt Workflow", () => {
       ).status
     ).toBe('served_expiry_unavailable');
     expect(
-      (await verifyTlsDeployment(client, { ...base, domain: 'other.example.com' })).status
+      (
+        await verifyTlsDeployment(client, {
+          ...base,
+          domain: 'other.example.com',
+          probeFn: async () => ({ authorized: true }),
+        })
+      ).status
     ).toBe('domain_not_covered');
     fake.certificates.set(99, { id: 99, domain_names: ['noexp.example.com'] });
     expect(
@@ -147,6 +199,7 @@ describe("REQ-015: SRE Diagnostics & One-Shot Let's Encrypt Workflow", () => {
           ...base,
           certificateId: 99,
           domain: 'noexp.example.com',
+          probeFn: async () => ({ authorized: true }),
         })
       ).status
     ).toBe('configured_expiry_unavailable');
@@ -157,6 +210,7 @@ describe("REQ-015: SRE Diagnostics & One-Shot Let's Encrypt Workflow", () => {
           ...base,
           certificateId: 98,
           domain: 'noexp.example.com',
+          probeFn: async () => ({ authorized: true }),
         })
       ).status
     ).toBe('domain_not_covered');
@@ -190,8 +244,17 @@ describe("REQ-015: SRE Diagnostics & One-Shot Let's Encrypt Workflow", () => {
     });
     expect(created.ok).toBe(true);
 
-    // Timeout on POST /nginx/certificates triggers recovery lookup (ignoring non-LE certs)
-    fake.certificates.set(77, { id: 77, provider: 'other', domain_names: ['npm.protected.local'] });
+    fake.certificates.set(77, {
+      id: 77,
+      provider: 'other',
+      domain_names: ['recovered.example.com'],
+    });
+    fake.certificates.set(78, {
+      id: 78,
+      provider: 'letsencrypt',
+      domain_names: ['recovered.example.com'],
+      expires_on: '2027-06-01T00:00:00.000Z',
+    });
     const baseFetch = fake.createFetch();
     const timeoutClient = new NpmClient(runtime.instances.get('default')!, {
       fetchFn: async (input, init) => {
@@ -205,16 +268,15 @@ describe("REQ-015: SRE Diagnostics & One-Shot Let's Encrypt Workflow", () => {
       },
     });
     const recovered = await createProxyHostWithLetsEncrypt(timeoutClient, runtime, {
-      domainNames: ['npm.protected.local'],
+      domainNames: ['recovered.example.com'],
       forwardScheme: 'http',
       forwardHost: '10.0.0.50',
       forwardPort: 3000,
     });
     expect(recovered.ok).toBe(false);
     expect(recovered.failed_step).toBe('create_certificate');
-    expect((recovered.created_certificate as Record<string, unknown>).id).toBe(2);
+    expect((recovered.created_certificate as Record<string, unknown>).id).toBe(78);
 
-    // Timeout recovery when 0 certificates match requested domains returns null
     const noMatchRecovered = await createProxyHostWithLetsEncrypt(timeoutClient, runtime, {
       domainNames: ['never-created.example.com'],
       forwardScheme: 'http',
@@ -223,7 +285,6 @@ describe("REQ-015: SRE Diagnostics & One-Shot Let's Encrypt Workflow", () => {
     });
     expect(noMatchRecovered.created_certificate).toBeNull();
 
-    // Timeout recovery when GET /nginx/certificates also fails or returns 0 matches
     const timeoutAndListFailClient = new NpmClient(runtime.instances.get('default')!, {
       fetchFn: async (input, init) => {
         const u = input instanceof URL ? input.toString() : '';
@@ -246,7 +307,6 @@ describe("REQ-015: SRE Diagnostics & One-Shot Let's Encrypt Workflow", () => {
     });
     expect(unrecovered.created_certificate).toBeNull();
 
-    // Non-timeout cert failure + step 2 proxy host failure returning partial created_certificate
     const step2FailClient = new NpmClient(runtime.instances.get('default')!, {
       fetchFn: async (input, init) => {
         const u = input instanceof URL ? input.toString() : '';
@@ -290,14 +350,28 @@ describe("REQ-015: SRE Diagnostics & One-Shot Let's Encrypt Workflow", () => {
   });
 });
 
-describe('REQ-016, REQ-017 & REQ-018: Security Audit (20 checks), Drift Diff, CVE Matcher & SARIF 2.1.0', () => {
-  it('REQ-016 & REQ-018 evaluates 20 hardening checks and exports 0600 SARIF 2.1.0', async () => {
+describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-021), Drift Ed25519, Real NVD v2.0 & SARIF', () => {
+  it('REQ-016, REQ-018 & REQ-038 evaluates 21 hardening checks (with ?expand=items,clients & NPM-SEC-021) and exports 0600 SARIF', async () => {
     const fake = new FakeNpmServer();
     const { client } = makeClient(fake);
     const liveReport = await runNpmSecurityAudit(client, Date.parse('2026-12-22T00:00:00.000Z'));
-    expect(liveReport.totalChecks).toBe(20);
+    expect(liveReport.totalChecks).toBe(21);
+    const liveSec012 = liveReport.results.find((c) => c.id === 'NPM-SEC-012');
+    expect(liveSec012?.status).toBe('PASS'); // expanded items/clients populated!
 
-    // Degraded snapshot triggers failures across CRITICAL/HIGH/MEDIUM/LOW
+    // parseAuditSnapshotFromJson validation
+    expect(() => parseAuditSnapshotFromJson(null, 'x')).toThrow(NpmValidationError);
+    expect(() => parseAuditSnapshotFromJson({ proxyHosts: 'bad' }, 'x')).toThrow(
+      NpmValidationError
+    );
+    const parsedSnap = parseAuditSnapshotFromJson(
+      { version: { major: 2, minor: 17 }, proxyHosts: [null, { id: 1 }] },
+      'snap',
+      Date.parse('2026-12-22T00:00:00.000Z')
+    );
+    expect(parsedSnap.proxyHosts).toHaveLength(1);
+    expect(parsedSnap.version).toEqual({ major: 2, minor: 17, revision: 0 });
+
     const degraded = evaluateAuditSnapshot({
       instanceId: 'prod',
       version: { major: 2, minor: 12, revision: 0 },
@@ -336,58 +410,177 @@ describe('REQ-016, REQ-017 & REQ-018: Security Audit (20 checks), Drift Diff, CV
       ],
       accessLists: [
         { id: 1, items: [], clients: [], pass_auth: true },
-        { id: 2, items: [{ username: 'u' }], clients: [] },
+        { id: 2, items: [{ username: 'u' }], clients: [{ address: 'all', directive: 'allow' }] },
+        { id: 3, items: [], clients: [{ address: '0.0.0.0/0', directive: 'allow' }] },
       ],
       settings: [{ id: 'default-site', value: 'congratulations' }],
       nowMs: Date.parse('2026-12-22T00:00:00.000Z'),
     });
+    expect(degraded.totalChecks).toBe(21);
     expect(degraded.summary.CRITICAL).toBe(1);
-    expect(degraded.failedChecks).toBeGreaterThanOrEqual(15);
+    const sec021 = degraded.results.find((c) => c.id === 'NPM-SEC-021');
+    expect(sec021?.status).toBe('FAIL');
+    expect(sec021?.severity).toBe('HIGH');
+    expect(sec021?.affectedIds).toEqual([2, 3]);
+    expect(degraded.failedChecks).toBeGreaterThanOrEqual(16);
 
-    const sarif = buildSarif210Report(degraded);
+    const sarif = buildSarif210Report(degraded) as {
+      $schema: string;
+      version: string;
+      runs: Array<{
+        tool: {
+          driver: {
+            name: string;
+            version: string;
+            rules: Array<{
+              id: string;
+              name: string;
+              shortDescription: { text: string };
+              properties: { severity: string; domain: string };
+            }>;
+          };
+        };
+        results: Array<{
+          ruleId: string;
+          level: string;
+          message: { text: string };
+          locations: Array<{ physicalLocation: { artifactLocation: { uri: string } } }>;
+          partialFingerprints: { primaryLocationLineHash: string };
+          properties: { severity: string; domain: string; affectedIds: number[] };
+        }>;
+      }>;
+    };
+    expect(sarif.$schema).toBe('https://json.schemastore.org/sarif-2.1.0.json');
     expect(sarif.version).toBe('2.1.0');
+    const run0 = sarif.runs[0]!;
+    expect(run0.tool.driver.name).toBe(PACKAGE_NAME);
+    expect(run0.tool.driver.version).toBe(PACKAGE_VERSION);
+    expect(run0.tool.driver.rules).toHaveLength(21);
+    expect(run0.tool.driver.rules[0]!.name).toBe(
+      run0.tool.driver.rules[0]!.id.replaceAll('-', '_')
+    );
+    expect(run0.tool.driver.rules[0]!.shortDescription.text.length).toBeGreaterThan(3);
+    expect(run0.tool.driver.rules[0]!.properties.severity).toBeTruthy();
+    expect(run0.tool.driver.rules[0]!.properties.domain).toBeTruthy();
+    expect(run0.results).toHaveLength(degraded.failedChecks);
+
+    const critRes = run0.results.find((r) => r.properties.severity === 'CRITICAL')!;
+    const highRes = run0.results.find((r) => r.properties.severity === 'HIGH')!;
+    const medRes = run0.results.find((r) => r.properties.severity === 'MEDIUM')!;
+    const lowRes = run0.results.find((r) => r.properties.severity === 'LOW')!;
+    expect(critRes.level).toBe('error');
+    expect(highRes.level).toBe('error');
+    expect(medRes.level).toBe('warning');
+    expect(lowRes.level).toBe('note');
+    expect(critRes.message.text).toContain(': ');
+    expect(critRes.locations[0]!.physicalLocation.artifactLocation.uri).toBe(
+      `npm://prod/${critRes.properties.domain.toLowerCase()}`
+    );
+    const expectedHash = crypto
+      .createHash('sha256')
+      .update(`prod:${critRes.ruleId}:${critRes.properties.affectedIds.join(',')}`, 'utf8')
+      .digest('hex');
+    expect(critRes.partialFingerprints.primaryLocationLineHash).toBe(expectedHash);
+
+    // Explicit LOW severity maps to 'note' and unsafe instanceId is sanitized in filename
+    const lowSarif = buildSarif210Report({
+      ...degraded,
+      instanceId: 'prod / eu',
+      failedChecks: 1,
+      results: [
+        {
+          id: 'NPM-SEC-999',
+          title: 'Low check',
+          severity: 'LOW',
+          domain: 'Settings',
+          status: 'FAIL',
+          affectedIds: [1, 2],
+          reason: 'low detail',
+        },
+      ],
+    }) as typeof sarif;
+    expect(lowSarif.runs[0]!.results[0]!.level).toBe('note');
+    expect(lowSarif.runs[0]!.results[0]!.locations[0]!.physicalLocation.artifactLocation.uri).toBe(
+      'npm://prod / eu/settings'
+    );
+
     const dir = makeTempDir();
-    const exp = exportComplianceSarif0600(dir, degraded);
+    const exp = exportComplianceSarif0600(dir, { ...degraded, instanceId: 'prod / eu' });
+    expect(path.basename(exp.sarifPath)).toBe('prod___eu.sarif');
+    expect(exp.sarifSha256Path).toBe(`${exp.sarifPath}.sha256`);
     expect(fs.statSync(exp.sarifPath).mode & 0o777).toBe(0o600);
-    expect(fs.readFileSync(exp.sarifSha256Path, 'utf8').trim()).toBe(exp.sarifSha256);
+    const sarifRaw = fs.readFileSync(exp.sarifPath, 'utf8');
+    expect(sarifRaw.endsWith('\n')).toBe(true);
+    const recomputed = crypto.createHash('sha256').update(sarifRaw, 'utf8').digest('hex');
+    expect(exp.sarifSha256).toBe(recomputed);
+    expect(fs.readFileSync(exp.sarifSha256Path, 'utf8')).toBe(`${exp.sarifSha256}\n`);
     expect(exp.findingCount).toBe(degraded.failedChecks);
   });
 
-  it('REQ-017 computes canonical drift diff with SHA-256 and detached Ed25519 signature verification', () => {
+  it('REQ-017 & REQ-034 computes canonical drift diff and enforces strict Ed25519 key type verification', () => {
     const dir = makeTempDir();
     const basePath = path.join(dir, 'golden.json');
     const snap1 = {
       created_on: '2026-01-01',
       host: { port: 80, secret: 'should-redact' },
+      tags: ['a', 'b'],
       extra: 1,
     };
     const saved = saveGoldenSnapshot0600(basePath, snap1);
+    expect(saved.sha256).toHaveLength(64);
+    expect(fs.readFileSync(`${basePath}.sha256`, 'utf8')).toBe(`${saved.sha256}\n`);
     expect(canonicalizeNpmSnapshot(snap1)).toContain('[REDACTED]');
 
-    // Same declarative config with different volatile timestamp -> zero drift
     const noDrift = diffNpmConfig(basePath, {
       created_on: '2026-12-22',
       host: { port: 80, secret: 'other' },
+      tags: ['a', 'b'],
       extra: 1,
     });
     expect(noDrift.drifted).toBe(false);
+    expect(noDrift.changes).toEqual([]);
+    expect(noDrift.signatureVerified).toBe(false);
+    expect(noDrift.baselineSha256).toBe(saved.sha256);
 
-    // Mutated config -> added, removed, changed detected
-    const drifted = diffNpmConfig(basePath, { host: { port: 443, secret: 'x' }, addedKey: true });
+    const drifted = diffNpmConfig(basePath, {
+      host: { port: 443, secret: 'x' },
+      tags: ['a', 'c'],
+      addedKey: true,
+    });
     expect(drifted.drifted).toBe(true);
     expect(drifted.changes.map((c) => c.kind).toSorted((a, b) => a.localeCompare(b))).toEqual([
       'added',
       'changed',
+      'changed',
       'removed',
     ]);
+    expect(drifted.changes.find((c) => c.path === 'host.port')).toEqual({
+      path: 'host.port',
+      kind: 'changed',
+      baseline: 80,
+      live: 443,
+    });
+    expect(drifted.changes.find((c) => c.path === 'addedKey')).toEqual({
+      path: 'addedKey',
+      kind: 'added',
+      live: true,
+    });
+    expect(drifted.changes.find((c) => c.path === 'extra')).toEqual({
+      path: 'extra',
+      kind: 'removed',
+      baseline: 1,
+    });
 
-    // SHA-256 mismatch rejected
+    // Uppercase expectedSha256 matches case-insensitively; mismatch throws BASELINE_SHA256_MISMATCH
+    expect(
+      diffNpmConfig(basePath, snap1, { expectedSha256: saved.sha256.toUpperCase() }).drifted
+    ).toBe(false);
     expect(() => diffNpmConfig(basePath, snap1, { expectedSha256: '00'.repeat(32) })).toThrow(
-      NpmSecurityError
+      /SHA-256/
     );
 
     // Detached Ed25519 signature verification
-    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const { publicKey, privateKey } = TEST_ED25519;
     const pubPath = path.join(dir, 'pub.pem');
     const sigPath = path.join(dir, 'golden.sig');
     fs.writeFileSync(pubPath, publicKey.export({ type: 'spki', format: 'pem' }), { mode: 0o600 });
@@ -401,7 +594,44 @@ describe('REQ-016, REQ-017 & REQ-018: Security Audit (20 checks), Drift Diff, CV
     });
     expect(verified.signatureVerified).toBe(true);
 
-    // Missing sigPath or invalid sig fails closed
+    // REQ-031: Reject non-Ed25519 (RSA) public key PEM fail-closed
+    const rsaPubPath = path.join(dir, 'rsa-pub.pem');
+    fs.writeFileSync(rsaPubPath, TEST_RSA_PUB_PEM, {
+      mode: 0o600,
+    });
+    expect(() =>
+      diffNpmConfig(basePath, snap1, {
+        ed25519PublicKeyPath: rsaPubPath,
+        signatureFilePath: sigPath,
+      })
+    ).toThrow(/Ed25519/);
+
+    // Sidecar removed, empty baseline, malformed PEM, and non-object JSON baseline
+    const noSidecarPath = path.join(dir, 'nosidecar.json');
+    fs.writeFileSync(noSidecarPath, JSON.stringify({ extra: 1 }), { mode: 0o600 });
+    expect(diffNpmConfig(noSidecarPath, { extra: 1 }).drifted).toBe(false);
+
+    const emptyBase = path.join(dir, 'empty.json');
+    fs.writeFileSync(emptyBase, '   ', { mode: 0o600 });
+    expect(() => diffNpmConfig(emptyBase, snap1)).toThrow(NpmSecurityError);
+
+    const badJsonBase = path.join(dir, 'badjson.json');
+    fs.writeFileSync(badJsonBase, '{bad-json', { mode: 0o600 });
+    expect(() => diffNpmConfig(badJsonBase, snap1)).toThrow(NpmSecurityError);
+
+    const arrayBase = path.join(dir, 'array.json');
+    fs.writeFileSync(arrayBase, '[]', { mode: 0o600 });
+    expect(() => diffNpmConfig(arrayBase, snap1)).toThrow(NpmSecurityError);
+
+    const badPemPath = path.join(dir, 'bad.pem');
+    fs.writeFileSync(badPemPath, 'not-a-pem', { mode: 0o600 });
+    expect(() =>
+      diffNpmConfig(basePath, snap1, {
+        ed25519PublicKeyPath: badPemPath,
+        signatureFilePath: sigPath,
+      })
+    ).toThrow(/Invalid Ed25519/);
+
     expect(() => diffNpmConfig(basePath, snap1, { ed25519PublicKeyPath: pubPath })).toThrow(
       NpmSecurityError
     );
@@ -411,7 +641,7 @@ describe('REQ-016, REQ-017 & REQ-018: Security Audit (20 checks), Drift Diff, CV
     ).toThrow(NpmSecurityError);
   });
 
-  it('REQ-018 matches offline CVE catalog and opt-in NVD v2.0 with air-gap bypass', async () => {
+  it('REQ-018 & REQ-038 matches real NIST NVD v2.0 CVSS v4.0/v3.1/v2 metrics, English descriptions & version-aware CPE ranges', async () => {
     expect(isVersionLessThan('2.11.3', '2.11.4')).toBe(true);
     expect(isVersionLessThan('2.17.1', '2.11.4')).toBe(false);
     expect(isVersionLessThan('1.9.9', '2.0.0')).toBe(true);
@@ -428,32 +658,107 @@ describe('REQ-016, REQ-017 & REQ-018: Security Audit (20 checks), Drift Diff, CV
         {
           cve: {
             id: 'CVE-2026-99999',
-            severity: 'CRITICAL',
-            descriptions: [{ value: 'Synthetic NVD item' }],
+            metrics: {
+              cvssMetricV31: [{ cvssData: { baseSeverity: 'CRITICAL', baseScore: 9.8 } }],
+            },
+            descriptions: [
+              { lang: 'es', value: 'Descripción en español' },
+              { lang: 'en', value: 'Critical auth bypass in legacy NPM' },
+            ],
+            configurations: [
+              {
+                nodes: [
+                  {
+                    cpeMatch: [
+                      {
+                        vulnerable: true,
+                        versionStartIncluding: '2.0.0',
+                        versionEndExcluding: '2.12.0',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          cve: {
+            id: 'CVE-2026-77777',
+            metrics: {
+              cvssMetricV2: [{ baseSeverity: 'HIGH' }],
+            },
+            descriptions: [{ lang: 'en', value: 'Inclusive upper bound advisory' }],
+            configurations: [
+              {
+                nodes: [
+                  {
+                    cpeMatch: [
+                      { vulnerable: false, versionEndIncluding: '9.9.9' },
+                      { vulnerable: true, versionEndIncluding: '2.11.3' },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          cve: {
+            id: 'CVE-2026-66666',
+            metrics: { cvssMetricV40: [{ cvssData: { baseSeverity: 'LOW' } }] },
+            descriptions: [{ lang: 'en', value: 'Unbounded NVD advisory' }],
+            configurations: [{ nodes: [{ cpeMatch: [{ vulnerable: true }] }] }],
+          },
+        },
+        {
+          cve: {
+            id: 'CVE-2026-55555',
+            metrics: { cvssMetricV31: [null, { cvssData: { baseSeverity: 'BOGUS' } }] },
+            descriptions: null,
+            configurations: [
+              { nodes: [{ cpeMatch: [{ vulnerable: true, versionStartIncluding: '2.15.0' }] }] },
+            ],
           },
         },
         {
           cve: {
             id: 'CVE-2024-46256', // duplicate with offline catalog
-            severity: 'UNKNOWN_SEV',
             descriptions: [],
           },
         },
-        { cve: { id: 'CVE-2026-88888', severity: 123 } },
         { cve: null },
       ],
     });
-    const onlineReport = await checkNpmCves('2.11.3', {
+
+    // Detected 2.11.3 matches CVE-2026-99999 (CRITICAL, EN desc), CVE-2026-77777 (HIGH, >2.11.3), CVE-2026-66666 (LOW)
+    const onlineOld = await checkNpmCves('2.11.3', {
       offlineMode: false,
       queryNvd: true,
       dnsLookupFn: PUBLIC_DNS,
       fetchFn: async () => new Response(nvdBody, { status: 200 }),
     });
-    expect(onlineReport.nvdQueried).toBe(true);
-    expect(onlineReport.matches.map((m) => m.cveId)).toContain('CVE-2026-99999');
-    expect(onlineReport.matches.map((m) => m.cveId)).toContain('CVE-2026-88888');
+    expect(onlineOld.nvdQueried).toBe(true);
+    const crit = onlineOld.matches.find((m) => m.cveId === 'CVE-2026-99999');
+    expect(crit?.severity).toBe('CRITICAL');
+    expect(crit?.summary).toBe('Critical auth bypass in legacy NPM');
+    expect(crit?.fixedVersion).toBe('2.12.0');
+    const inc = onlineOld.matches.find((m) => m.cveId === 'CVE-2026-77777');
+    expect(inc?.severity).toBe('HIGH');
+    expect(inc?.fixedVersion).toBe('>2.11.3');
+    expect(onlineOld.matches.find((m) => m.cveId === 'CVE-2026-66666')?.severity).toBe('LOW');
 
-    // Non-array vulnerabilities & HTTP 500 from NVD return empty NVD matches gracefully
+    // Detected 2.17.1 does NOT false-positive on CPE ranges fixed in <2.12.0 or <=2.11.3!
+    const onlinePatched = await checkNpmCves('2.17.1', {
+      offlineMode: false,
+      queryNvd: true,
+      dnsLookupFn: PUBLIC_DNS,
+      fetchFn: async () => new Response(nvdBody, { status: 200 }),
+    });
+    expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-99999');
+    expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-77777');
+    expect(onlinePatched.matches.map((m) => m.cveId)).toContain('CVE-2026-66666');
+
     const badJsonReport = await checkNpmCves('2.17.1', {
       offlineMode: false,
       queryNvd: true,
@@ -462,6 +767,13 @@ describe('REQ-016, REQ-017 & REQ-018: Security Audit (20 checks), Drift Diff, CV
         new Response(JSON.stringify({ vulnerabilities: 'bad' }), { status: 200 }),
     });
     expect(badJsonReport.matches).toEqual([]);
+    const malformedNvd = await checkNpmCves('2.17.1', {
+      offlineMode: false,
+      queryNvd: true,
+      dnsLookupFn: PUBLIC_DNS,
+      fetchFn: async () => new Response('{not-json', { status: 200 }),
+    });
+    expect(malformedNvd.matches).toEqual([]);
     const errNvdReport = await checkNpmCves('2.17.1', {
       offlineMode: false,
       queryNvd: true,

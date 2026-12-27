@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Tecno Consultores
 
 import * as crypto from 'node:crypto';
-import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { writeAtomicFile0600 } from '../security/fileGuard.js';
 import { redactOutbound } from '../security/redactor.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from '../version.js';
 import type { AuditSeverity, SecurityAuditReport, SecurityCheckResult } from './securityAudit.js';
@@ -65,7 +65,7 @@ export function buildSarif210Report(report: SecurityAuditReport): Record<string,
             version: PACKAGE_VERSION,
             rules: report.results.map((r) => ({
               id: r.id,
-              name: r.title,
+              name: r.id.replaceAll('-', '_'),
               shortDescription: { text: r.title },
               properties: { severity: r.severity, domain: r.domain },
             })),
@@ -82,7 +82,6 @@ export function exportComplianceSarif0600(
   outputDir: string,
   report: SecurityAuditReport
 ): SarifExportResult {
-  fs.mkdirSync(outputDir, { recursive: true, mode: 0o700 });
   const safeId = report.instanceId.replace(/[^a-zA-Z0-9._-]/g, '_');
   const sarifPath = path.join(outputDir, `${safeId}.sarif`);
   const sarifSha256Path = `${sarifPath}.sha256`;
@@ -90,10 +89,8 @@ export function exportComplianceSarif0600(
   const content = `${JSON.stringify(sarifDoc, null, 2)}\n`;
   const sha256 = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
 
-  fs.writeFileSync(sarifPath, content, { mode: 0o600 });
-  fs.chmodSync(sarifPath, 0o600);
-  fs.writeFileSync(sarifSha256Path, `${sha256}\n`, { mode: 0o600 });
-  fs.chmodSync(sarifSha256Path, 0o600);
+  writeAtomicFile0600(sarifPath, content);
+  writeAtomicFile0600(sarifSha256Path, `${sha256}\n`);
 
   return {
     sarifPath,

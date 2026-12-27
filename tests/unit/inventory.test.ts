@@ -28,8 +28,8 @@ afterEach(() => {
   }
 });
 
-describe('REQ-001 & REQ-002: Config & Multi-Instance Fleet Inventory', () => {
-  it('REQ-001 loads single-instance HTTP and HTTPS without warnings', () => {
+describe('REQ-001, REQ-002, REQ-031, REQ-032 & REQ-034: Config & Multi-Instance Fleet Inventory', () => {
+  it('REQ-001, REQ-031, REQ-032 & REQ-034 loads single-instance HTTP/HTTPS and v1.2.0 security env vars', () => {
     const httpCfg = loadRuntimeConfig({
       NPM_URL: 'http://192.168.1.50:81/api/',
       NPM_EMAIL: 'agent@example.com',
@@ -41,6 +41,9 @@ describe('REQ-001 & REQ-002: Config & Multi-Instance Fleet Inventory', () => {
       NPM_TLS_CA_FILE: '/etc/ssl/ca.pem',
       NPM_TLS_FINGERPRINT_SHA256: 'aa:'.repeat(31) + 'bb',
       NPM_LOG_DIR: '/var/log/npm',
+      NPM_OUTPUT_DIR: '/tmp/npm-out',
+      NPM_BASELINE_PUBKEY_PATH: '/etc/npm/baseline.pub.pem',
+      NPM_PLAN_SIGNING_SECRET: 's'.repeat(40),
       NPM_TIMEOUT_MS: '20000',
     });
     const inst = httpCfg.instances.get('default')!;
@@ -58,22 +61,29 @@ describe('REQ-001 & REQ-002: Config & Multi-Instance Fleet Inventory', () => {
     expect(httpCfg.allowWrites).toBe(false);
     expect(httpCfg.toolsetProfile).toBe('sre-ro');
     expect(httpCfg.protectedDomainsExplicit).toBe(true);
+    expect(httpCfg.outputDir).toBe('/tmp/npm-out');
+    expect(httpCfg.baselinePubkeyPath).toBe('/etc/npm/baseline.pub.pem');
+    expect(httpCfg.planSigningSecret).toBe('s'.repeat(40));
 
-    const httpsCfg = loadRuntimeConfig({
-      NPM_URL: 'https://npm.prod.example.com',
-      NPM_EMAIL: 'agent@example.com',
-      NPM_PASSWORD: 'secret-value',
-      NPM_TOOLSET_PROFILE: 'full',
-      NPM_APPROVAL_MODE: 'code-only',
-      NPM_ALLOW_WRITES: 'true',
-      NPM_ALLOW_ADVANCED_CONFIG: 'yes',
-      NPM_ALLOW_ACCOUNT_MUTATION: '1',
-      NPM_ALLOW_CERT_EXPORT: 'on',
-      NPM_ALLOW_SELF_MUTATION: 'false',
-      NPM_OFFLINE: '0',
-      NPM_TOOLS_ALLOW: 'npm_list_*',
-      NPM_TOOLS_DENY: 'npm_delete_*',
-    });
+    const warnings: string[] = [];
+    const httpsCfg = loadRuntimeConfig(
+      {
+        NPM_URL: 'https://npm.prod.example.com',
+        NPM_EMAIL: 'agent@example.com',
+        NPM_PASSWORD: 'secret-value',
+        NPM_TOOLSET_PROFILE: 'full',
+        NPM_APPROVAL_MODE: 'code-only',
+        NPM_ALLOW_WRITES: 'true',
+        NPM_ALLOW_ADVANCED_CONFIG: 'yes',
+        NPM_ALLOW_ACCOUNT_MUTATION: '1',
+        NPM_ALLOW_CERT_EXPORT: 'on',
+        NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE: 'true',
+        NPM_OFFLINE: '0',
+        NPM_TOOLS_ALLOW: 'npm_list_*',
+        NPM_TOOLS_DENY: 'npm_delete_*',
+      },
+      (m) => warnings.push(m)
+    );
     expect(httpsCfg.instances.get('default')!.url).toBe('https://npm.prod.example.com');
     expect(httpsCfg.toolsetProfile).toBe('full');
     expect(httpsCfg.approvalMode).toBe('code-only');
@@ -81,8 +91,34 @@ describe('REQ-001 & REQ-002: Config & Multi-Instance Fleet Inventory', () => {
     expect(httpsCfg.allowAdvancedConfig).toBe(true);
     expect(httpsCfg.allowAccountMutation).toBe(true);
     expect(httpsCfg.allowCertExport).toBe(true);
+    expect(httpsCfg.allowProtectedDomainOverride).toBe(true);
     expect(httpsCfg.toolsAllow).toEqual(['npm_list_*']);
     expect(httpsCfg.toolsDeny).toEqual(['npm_delete_*']);
+    expect(warnings).toEqual([]);
+
+    // Deprecated alias emits stderr warning
+    const deprecatedWarnings: string[] = [];
+    const deprecatedCfg = loadRuntimeConfig(
+      {
+        NPM_URL: 'http://127.0.0.1:81',
+        NPM_EMAIL: 'a@b.com',
+        NPM_PASSWORD: 'p',
+        NPM_ALLOW_SELF_MUTATION: 'true',
+      },
+      (m) => deprecatedWarnings.push(m)
+    );
+    expect(deprecatedCfg.allowProtectedDomainOverride).toBe(true);
+    expect(deprecatedWarnings.join('\n')).toMatch(/deprecated/i);
+
+    // Weak NPM_PLAN_SIGNING_SECRET (< 32 chars) fails closed with NpmSecurityError
+    expect(() =>
+      loadRuntimeConfig({
+        NPM_URL: 'http://127.0.0.1:81',
+        NPM_EMAIL: 'a@b.com',
+        NPM_PASSWORD: 'p',
+        NPM_PLAN_SIGNING_SECRET: 'short-secret',
+      })
+    ).toThrow(NpmSecurityError);
   });
 
   it('REQ-001 loads chmod 0600 multi-instance YAML inventory with split *_env refs', () => {
@@ -169,6 +205,9 @@ describe('REQ-001 & REQ-002: Config & Multi-Instance Fleet Inventory', () => {
     expect(() => parseBoolEnv('maybe', false)).toThrow(NpmConfigError);
     expect(parseCsvEnv(' a, , b ')).toEqual(['a', 'b']);
     expect(parseCsvEnv(undefined)).toEqual([]);
+    expect(normalizeNpmUrl('http://127.0.0.1:81/api').baseUrl).toBe('http://127.0.0.1:81');
+    expect(normalizeNpmUrl('http://[::1]:81/').host).toBe('::1');
+    expect(() => normalizeNpmUrl('http://user:pass@127.0.0.1:81')).toThrow(NpmSecurityError);
     expect(() => normalizeNpmUrl('')).toThrow(NpmConfigError);
     expect(() => normalizeNpmUrl('not-a-url')).toThrow(NpmConfigError);
     expect(() => normalizeNpmUrl('ftp://host:81')).toThrow(NpmConfigError);
@@ -255,8 +294,25 @@ describe('REQ-001 & REQ-002: Config & Multi-Instance Fleet Inventory', () => {
         OK_PASS: 'pw',
       })
     ).toThrow(NpmConfigError);
+    expect(() =>
+      loadRuntimeConfig({
+        NPM_INVENTORY_FILE: writeInv(
+          'badpd.yaml',
+          'instances:\n  a:\n    url: http://127.0.0.1:81\n    email: a@b.com\n    password_env: OK_PASS\n    proxy_defaults:\n      ssl_forced: "yes"\n'
+        ),
+        OK_PASS: 'pw',
+      })
+    ).toThrow(NpmConfigError);
+    expect(() =>
+      loadRuntimeConfig({
+        NPM_INVENTORY_FILE: writeInv(
+          'badto.yaml',
+          'instances:\n  a:\n    url: http://127.0.0.1:81\n    email: a@b.com\n    password_env: OK_PASS\n    timeout_ms: 50\n'
+        ),
+        OK_PASS: 'pw',
+      })
+    ).toThrow(NpmConfigError);
 
-    // Default to first instance when default_instance is omitted
     const autoDefault = loadRuntimeConfig({
       NPM_INVENTORY_FILE: writeInv(
         'autodef.yaml',

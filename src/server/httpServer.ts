@@ -2,23 +2,28 @@
 // Copyright (C) 2026 Tecno Consultores
 
 import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import type { NpmClient } from '../client/npmClient.js';
 import type { RuntimeConfig } from '../config/inventory.js';
 import {
   HttpSlidingWindowRateLimiter,
   formatRedactedErrorLog,
   type AuditSinkFn,
+  type HttpAuditRecord,
 } from '../security/httpSecurity.js';
 import { isIpInCidr, isLocalOrPrivateIp } from '../security/ipCidr.js';
 import {
   NPM_MCP_SCOPES,
-  assertHttpAuthConfigured,
   authenticateHttpRequest,
+  prepareHttpAuthConfig,
   type HttpAuthConfig,
   type ScopedPrincipal,
 } from '../security/rbac.js';
+import { DocsIndexCache } from '../services/docsGrounding.js';
+import { HybridSafeModePlanner } from '../services/safeMode.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from '../version.js';
-import { createNpmMcpServer, type NpmMcpServerOptions } from './mcpServer.js';
+import { buildClientsMap, createNpmMcpServer, type NpmMcpServerOptions } from './mcpServer.js';
 
 export interface CertExpiryMetricSample {
   readonly instance: string;
@@ -26,12 +31,15 @@ export interface CertExpiryMetricSample {
   readonly expiresEpochSeconds: number;
 }
 
+export type CertMetricsProvider = () =>
+  readonly CertExpiryMetricSample[] | Promise<readonly CertExpiryMetricSample[]>;
+
 export interface StreamableHttpServerOptions {
   readonly runtime: RuntimeConfig;
   readonly auth: HttpAuthConfig;
   readonly serverDeps?: Omit<
     NpmMcpServerOptions,
-    'runtime' | 'profileOverride' | 'principalHasMutate'
+    'runtime' | 'profileOverride' | 'principalHasMutate' | 'principalHasAudit'
   >;
   readonly allowedHosts?: readonly string[];
   readonly allowedClientCidrs?: readonly string[];
@@ -39,7 +47,7 @@ export interface StreamableHttpServerOptions {
   readonly authorizationServers?: readonly string[];
   readonly rateLimiter?: HttpSlidingWindowRateLimiter;
   readonly auditSink?: AuditSinkFn;
-  readonly getCertMetrics?: () => readonly CertExpiryMetricSample[];
+  readonly getCertMetrics?: CertMetricsProvider;
   readonly resolveRemoteIp?: (req: http.IncomingMessage) => string;
   readonly errorLogger?: (message: string) => void;
 }
@@ -62,6 +70,7 @@ const MUTATION_TOOL_PREFIXES = [
   'npm_plan_',
   'npm_apply_',
   'npm_manage_',
+  'npm_export_',
 ];
 
 export const OSHP_SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
@@ -121,14 +130,26 @@ class HttpRedMetrics {
 interface RequestAuditState {
   principalId: string;
   tool?: string;
+  resource?: string;
+  targetId?: string | number;
   error?: string;
+}
+
+interface SharedHttpRuntimeState {
+  readonly clients: ReadonlyMap<string, NpmClient>;
+  readonly planner: HybridSafeModePlanner;
+  readonly docsCache: DocsIndexCache;
+  readonly ownsClients: boolean;
 }
 
 interface HttpDispatchContext {
   readonly options: StreamableHttpServerOptions;
+  readonly preparedAuth: HttpAuthConfig;
+  readonly shared: SharedHttpRuntimeState;
   readonly metrics: HttpRedMetrics;
   readonly rateLimiter: HttpSlidingWindowRateLimiter;
   readonly auditState: RequestAuditState;
+  readonly getServerOrigin: () => string;
 }
 
 function applyOshpHeaders(res: http.ServerResponse): void {
@@ -152,8 +173,7 @@ function sendJson(
   res.end(JSON.stringify(body));
 }
 
-function sendUnauthorized(res: http.ServerResponse, options: StreamableHttpServerOptions): void {
-  const origin = options.resourceOrigin ?? `http://${LOOPBACK_V4}`;
+function sendUnauthorized(res: http.ServerResponse, origin: string): void {
   sendJson(
     res,
     401,
@@ -237,8 +257,11 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   });
 }
 
-function buildResourceMetadata(options: StreamableHttpServerOptions): Record<string, unknown> {
-  const resource = options.resourceOrigin ?? `http://${LOOPBACK_V4}/mcp`;
+function buildResourceMetadata(
+  options: StreamableHttpServerOptions,
+  serverOrigin: string
+): Record<string, unknown> {
+  const resource = options.resourceOrigin ?? `${serverOrigin}/mcp`;
   return {
     resource,
     authorization_servers: [...(options.authorizationServers ?? [])],
@@ -247,34 +270,112 @@ function buildResourceMetadata(options: StreamableHttpServerOptions): Record<str
   };
 }
 
-function readToolNameParam(params: unknown): string | undefined {
-  if (!params || typeof params !== 'object') {
-    return undefined;
-  }
-  const name = (params as { name?: unknown }).name;
-  return typeof name === 'string' ? name : undefined;
+interface ParsedToolCallInfo {
+  readonly name: string;
+  readonly isMutation: boolean;
+  readonly resource?: string;
+  readonly targetId?: string | number;
 }
 
-function extractRequestedToolName(body: unknown): string | undefined {
-  if (!body || typeof body !== 'object') {
-    return undefined;
+function isMutationCall(name: string, args: Record<string, unknown> | undefined): boolean {
+  if (name === 'npm_diff_config' && args?.mode === 'save_golden') {
+    return true;
   }
-  const rpc = body as { method?: unknown; params?: unknown };
-  return rpc.method === 'tools/call' ? readToolNameParam(rpc.params) : undefined;
+  return MUTATION_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
 
-function isMutationToolName(toolName: string | undefined): boolean {
-  return (
-    toolName !== undefined && MUTATION_TOOL_PREFIXES.some((prefix) => toolName.startsWith(prefix))
-  );
+function extractCallResource(args: Record<string, unknown> | undefined): string | undefined {
+  if (!args) {
+    return undefined;
+  }
+  for (const key of ['resource_path', 'family', 'target']) {
+    if (typeof args[key] === 'string') {
+      return args[key];
+    }
+  }
+  return undefined;
+}
+
+function extractCallTargetId(args: Record<string, unknown> | undefined): string | undefined {
+  if (!args) {
+    return undefined;
+  }
+  for (const key of ['target_id', 'id', 'certificate_id', 'plan_id']) {
+    const val = args[key];
+    if (typeof val === 'number' || typeof val === 'string') {
+      return String(val);
+    }
+  }
+  return undefined;
+}
+
+function extractOptionalArgs(raw: unknown): Record<string, unknown> | undefined {
+  return raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : undefined;
+}
+
+function parseParamsRecord(
+  raw: unknown
+): { readonly name: string; readonly args: Record<string, unknown> | undefined } | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const params = raw as { name?: unknown; arguments?: unknown };
+  if (typeof params.name !== 'string') {
+    return null;
+  }
+  return { name: params.name, args: extractOptionalArgs(params.arguments) };
+}
+
+function extractToolCallParams(
+  rpc: unknown
+): { readonly name: string; readonly args: Record<string, unknown> | undefined } | null {
+  if (!rpc || typeof rpc !== 'object' || Array.isArray(rpc)) {
+    return null;
+  }
+  const obj = rpc as { method?: unknown; params?: unknown };
+  return obj.method === 'tools/call' ? parseParamsRecord(obj.params) : null;
+}
+
+function parseSingleToolCall(rpc: unknown): ParsedToolCallInfo | null {
+  const parsed = extractToolCallParams(rpc);
+  if (!parsed) {
+    return null;
+  }
+  const resource = extractCallResource(parsed.args);
+  const targetId = extractCallTargetId(parsed.args);
+  return {
+    name: parsed.name,
+    isMutation: isMutationCall(parsed.name, parsed.args),
+    ...(resource !== undefined ? { resource } : {}),
+    ...(targetId !== undefined ? { targetId } : {}),
+  };
+}
+
+function analyzeRpcCalls(body: unknown): {
+  readonly calls: readonly ParsedToolCallInfo[];
+  readonly readCost: number;
+  readonly mutationCost: number;
+} {
+  const items = Array.isArray(body) ? body : [body];
+  const calls = items.map(parseSingleToolCall).filter((c): c is ParsedToolCallInfo => c !== null);
+  const mutationCost = calls.filter((c) => c.isMutation).length;
+  const readCost = Math.max(0, items.length - mutationCost);
+  return { calls, readCost, mutationCost };
 }
 
 const UNSET_BODY = Symbol('UNSET_BODY');
 
-function sendBodyParseError(res: http.ServerResponse, err: unknown): void {
+function sendBodyParseError(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  err: unknown
+): void {
   const msg = (err as Error).message;
   const isTooLarge = msg === 'PAYLOAD_TOO_LARGE';
   sendJson(res, isTooLarge ? 413 : 400, { error: msg }, isTooLarge ? { connection: 'close' } : {});
+  if (isTooLarge) {
+    req.destroy();
+  }
 }
 
 async function parseMcpBodyOrRespond(
@@ -288,7 +389,7 @@ async function parseMcpBodyOrRespond(
   try {
     return await readJsonBody(req);
   } catch (err) {
-    sendBodyParseError(res, err);
+    sendBodyParseError(req, res, err);
     return UNSET_BODY;
   }
 }
@@ -309,6 +410,38 @@ async function executeMcpTransport(
   }
 }
 
+function recordToolAuditMetadata(
+  auditState: RequestAuditState,
+  calls: readonly ParsedToolCallInfo[]
+): void {
+  const first = calls[0];
+  if (!first) {
+    return;
+  }
+  auditState.tool = calls.length === 1 ? first.name : calls.map((c) => c.name).join(',');
+  if (first.resource !== undefined) {
+    auditState.resource = first.resource;
+  }
+  if (first.targetId !== undefined) {
+    auditState.targetId = first.targetId;
+  }
+}
+
+function checkMcpRateLimits(
+  limiter: HttpSlidingWindowRateLimiter,
+  rateKey: string,
+  readCost: number,
+  mutationCost: number
+): boolean {
+  if (mutationCost > 0 && !limiter.allow(rateKey, true, mutationCost)) {
+    return false;
+  }
+  if (readCost > 0 && !limiter.allow(rateKey, false, readCost)) {
+    return false;
+  }
+  return true;
+}
+
 async function handleAuthorizedMcpPost(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -319,20 +452,22 @@ async function handleAuthorizedMcpPost(
   if (body === UNSET_BODY) {
     return;
   }
-  const toolName = extractRequestedToolName(body);
-  if (toolName !== undefined) {
-    ctx.auditState.tool = toolName;
-  }
-  const rateKey = `${normalizeRemoteIp(req.socket.remoteAddress)}:${principal.principalId}`;
-  if (!ctx.rateLimiter.allow(rateKey, isMutationToolName(toolName))) {
+  const analyzed = analyzeRpcCalls(body);
+  recordToolAuditMetadata(ctx.auditState, analyzed.calls);
+  const rateKey = `${getClientIp(req, ctx.options)}:${principal.principalId}`;
+  if (!checkMcpRateLimits(ctx.rateLimiter, rateKey, analyzed.readCost, analyzed.mutationCost)) {
     sendJson(res, 429, { error: 'TOO_MANY_REQUESTS' }, { 'retry-after': '60' });
     return;
   }
   const created = createNpmMcpServer({
     ...(ctx.options.serverDeps ?? {}),
     runtime: ctx.options.runtime,
+    clients: ctx.shared.clients,
+    planner: ctx.shared.planner,
+    docsCache: ctx.shared.docsCache,
     profileOverride: principal.toolsetProfile,
     principalHasMutate: principal.scopes.has('npm:mutate'),
+    principalHasAudit: principal.scopes.has('npm:audit'),
   });
   await executeMcpTransport(req, res, body, created);
 }
@@ -360,35 +495,39 @@ function handlePublicGetRoute(
   pathname: string,
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  options: StreamableHttpServerOptions
+  ctx: HttpDispatchContext
 ): boolean {
   if (pathname === '/healthz') {
-    handleHealthzRoute(req, res, options);
+    handleHealthzRoute(req, res, ctx.options);
     return true;
   }
   if (pathname === '/.well-known/oauth-protected-resource') {
-    sendJson(res, 200, buildResourceMetadata(options));
+    sendJson(res, 200, buildResourceMetadata(ctx.options, ctx.getServerOrigin()));
     return true;
   }
   return false;
 }
 
-function handleMetricsEndpoint(
+async function handleMetricsEndpoint(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   ctx: HttpDispatchContext
-): void {
+): Promise<void> {
   if (req.method !== 'GET') {
     sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' });
     return;
   }
-  const principal = authenticateHttpRequest(req.headers.authorization, ctx.options.auth);
+  const principal = authenticateHttpRequest(req.headers.authorization, ctx.preparedAuth);
   if (principal === null) {
-    sendUnauthorized(res, ctx.options);
+    sendUnauthorized(res, ctx.getServerOrigin());
     return;
   }
   ctx.auditState.principalId = principal.principalId;
-  const certSamples = ctx.options.getCertMetrics ? ctx.options.getCertMetrics() : [];
+  if (!principal.scopes.has('npm:audit')) {
+    sendJson(res, 403, { error: 'FORBIDDEN_SCOPE', required_scope: 'npm:audit' });
+    return;
+  }
+  const certSamples = ctx.options.getCertMetrics ? await ctx.options.getCertMetrics() : [];
   res.writeHead(200, {
     ...OSHP_SECURITY_HEADERS,
     'content-type': 'text/plain; version=0.0.4; charset=utf-8',
@@ -406,9 +545,9 @@ async function handleMcpEndpoint(
     sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' });
     return;
   }
-  const principal = authenticateHttpRequest(req.headers.authorization, ctx.options.auth);
+  const principal = authenticateHttpRequest(req.headers.authorization, ctx.preparedAuth);
   if (principal === null) {
-    sendUnauthorized(res, ctx.options);
+    sendUnauthorized(res, ctx.getServerOrigin());
     return;
   }
   ctx.auditState.principalId = principal.principalId;
@@ -437,11 +576,11 @@ async function dispatchAuthorizedPath(
   ctx: HttpDispatchContext
 ): Promise<void> {
   const pathname = extractPathname(req.url!);
-  if (req.method === 'GET' && handlePublicGetRoute(pathname, req, res, ctx.options)) {
+  if (req.method === 'GET' && handlePublicGetRoute(pathname, req, res, ctx)) {
     return;
   }
   if (pathname === '/metrics') {
-    handleMetricsEndpoint(req, res, ctx);
+    await handleMetricsEndpoint(req, res, ctx);
     return;
   }
   if (pathname === '/mcp') {
@@ -461,12 +600,31 @@ async function routeHttpRequest(
     sendJson(res, 403, { error: 'FORBIDDEN_HOST_OR_CLIENT' });
     return;
   }
-  const clientIp = normalizeRemoteIp(req.socket.remoteAddress);
+  const clientIp = getClientIp(req, ctx.options);
   if (extractPathname(req.url!) !== '/mcp' && !ctx.rateLimiter.allow(clientIp, false)) {
     sendJson(res, 429, { error: 'TOO_MANY_REQUESTS' }, { 'retry-after': '60' });
     return;
   }
   await dispatchAuthorizedPath(req, res, ctx);
+}
+
+function buildAuditOptionalFields(
+  state: HttpDispatchContext['auditState']
+): Partial<Pick<HttpAuditRecord, 'tool' | 'resource' | 'targetId' | 'error'>> {
+  const out: { tool?: string; resource?: string; targetId?: string | number; error?: string } = {};
+  if (state.tool) {
+    out.tool = state.tool;
+  }
+  if (state.resource) {
+    out.resource = state.resource;
+  }
+  if (state.targetId !== undefined) {
+    out.targetId = state.targetId;
+  }
+  if (state.error) {
+    out.error = state.error;
+  }
+  return out;
 }
 
 function emitAuditOnFinish(
@@ -482,11 +640,10 @@ function emitAuditOnFinish(
     method: req.method!,
     path: extractPathname(req.url!),
     status: res.statusCode,
-    clientIp: normalizeRemoteIp(req.socket.remoteAddress),
+    clientIp: getClientIp(req, ctx.options),
     principalId: ctx.auditState.principalId,
     durationMs: Number(durationMs.toFixed(3)),
-    ...(ctx.auditState.tool ? { tool: ctx.auditState.tool } : {}),
-    ...(ctx.auditState.error ? { error: ctx.auditState.error } : {}),
+    ...buildAuditOptionalFields(ctx.auditState),
   });
 }
 
@@ -499,26 +656,72 @@ function handleRequestError(
   ctx.auditState.error = safeMsg;
   const logFn = ctx.options.errorLogger ?? ((msg: string) => process.stderr.write(`${msg}\n`));
   logFn(`[mcp-npm-http] unhandled error: ${safeMsg}`);
-  /* v8 ignore next 3 */
   if (!res.headersSent) {
     sendJson(res, 500, { error: 'INTERNAL_SERVER_ERROR' });
   }
 }
 
+function resolveSharedPlanner(options: StreamableHttpServerOptions): HybridSafeModePlanner {
+  const existing = options.serverDeps?.planner;
+  if (existing) {
+    return existing;
+  }
+  const secret = options.runtime.planSigningSecret;
+  return new HybridSafeModePlanner(secret ? { signingSecret: secret } : {});
+}
+
+function createSharedHttpState(options: StreamableHttpServerOptions): SharedHttpRuntimeState {
+  const deps = options.serverDeps ?? {};
+  const ownsClients = deps.clients === undefined;
+  const clients = deps.clients ?? buildClientsMap(options.runtime, deps.clientDeps);
+  return {
+    clients,
+    planner: resolveSharedPlanner(options),
+    docsCache: deps.docsCache ?? new DocsIndexCache(),
+    ownsClients,
+  };
+}
+
+function formatBoundAddress(info: AddressInfo): string {
+  const isWildcard = info.address === '0.0.0.0' || info.address === '::';
+  const host = isWildcard ? LOOPBACK_V4 : info.address;
+  const formatted = host.includes(':') ? `[${host}]` : host;
+  return `http://${formatted}:${info.port}`;
+}
+
+function resolveBoundOrigin(server: http.Server, explicit?: string): string {
+  if (explicit) {
+    return explicit;
+  }
+  const addr = server.address();
+  return addr && typeof addr === 'object' ? formatBoundAddress(addr) : `http://${LOOPBACK_V4}`;
+}
+
 export function createStreamableHttpServer(options: StreamableHttpServerOptions): http.Server {
-  assertHttpAuthConfigured(options.auth);
+  const preparedAuth = prepareHttpAuthConfig(options.auth);
+  const shared = createSharedHttpState(options);
   const metrics = new HttpRedMetrics();
   const rateLimiter = options.rateLimiter ?? new HttpSlidingWindowRateLimiter();
   const server = http.createServer((req, res) => {
     const startedAt = performance.now();
     const ctx: HttpDispatchContext = {
       options,
+      preparedAuth,
+      shared,
       metrics,
       rateLimiter,
       auditState: { principalId: 'anonymous' },
+      getServerOrigin: () => resolveBoundOrigin(server, options.resourceOrigin),
     };
     res.once('finish', () => emitAuditOnFinish(req, res, startedAt, ctx));
     void routeHttpRequest(req, res, ctx).catch((err: unknown) => handleRequestError(err, res, ctx));
+  });
+  server.on('close', () => {
+    if (shared.ownsClients) {
+      for (const client of shared.clients.values()) {
+        void client.close();
+      }
+    }
   });
   server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
   server.requestTimeout = HTTP_REQUEST_TIMEOUT_MS;
