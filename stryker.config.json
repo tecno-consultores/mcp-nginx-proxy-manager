@@ -19,6 +19,7 @@
     "src/security/validators.ts",
     "src/security/ssrfGuard.ts",
     "src/security/errors.ts",
+    "src/config/inventory.ts",
     "src/client/circuitBreaker.ts",
     "src/client/totp.ts",
     "src/client/versionCompat.ts",
@@ -26,6 +27,7 @@
     "src/services/sarifExport.ts",
     "src/services/configDiff.ts",
     "src/services/cveMatcher.ts",
+    "src/services/securityAudit.ts",
     "src/server/outputEnvelope.ts",
     "src/server/toolProfiles.ts",
     "src/tools/collectionFilter.ts"

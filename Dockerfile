@@ -17,7 +17,7 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 COPY assets ./assets
 COPY schemas ./schemas
-RUN pnpm run build && pnpm prune --prod --ignore-scripts && mkdir -p /app/output && chmod 700 /app/output
+RUN pnpm run build && pnpm prune --prod --ignore-scripts
 
 FROM sinfallas/base-node-ionic:26@sha256:6f47c02a88b79e8123ee461b2098fedc553ab253df81e13f9bb9a21e5a6b2a77 AS runtime
 
@@ -26,12 +26,12 @@ LABEL org.opencontainers.image.title="mcp-nginx-proxy-manager" \
       org.opencontainers.image.licenses="MIT"
 
 WORKDIR /app
-COPY --from=builder --chown=10001:10001 /app/output ./output
-COPY --from=builder --chown=10001:10001 /app/package.json /app/LICENSE ./
-COPY --from=builder --chown=10001:10001 /app/node_modules ./node_modules
-COPY --from=builder --chown=10001:10001 /app/dist ./dist
-COPY --from=builder --chown=10001:10001 /app/assets ./assets
-COPY --from=builder --chown=10001:10001 /app/schemas ./schemas
+COPY --from=builder /app/package.json /app/LICENSE ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/assets ./assets
+COPY --from=builder /app/schemas ./schemas
+RUN mkdir -p /app/output && chown 10001:10001 /app/output && chmod 700 /app/output
 
 ENV NODE_ENV=production \
     HOME=/tmp \

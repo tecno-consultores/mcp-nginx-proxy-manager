@@ -18,7 +18,9 @@ import {
   EXIT_OK,
   EXIT_RUNTIME,
   EXIT_SECURITY,
+  NpmConfigError,
 } from '../../src/security/errors.js';
+import { PACKAGE_NAME } from '../../src/version.js';
 import { FakeNpmServer } from '../fakeNpmServer.js';
 
 const tempDirs: string[] = [];
@@ -94,14 +96,36 @@ describe('REQ-024 & REQ-030: Complete 9-Subcommand Async CLI Lifecycle, --from-s
     );
 
     const skillDir = path.join(dir, 'skills');
-    expect(await runCliAsync(['install-skill'], io1.io)).toBe(EXIT_OK);
+    const skillStdoutIo = createIo();
+    expect(await runCliAsync(['install-skill'], skillStdoutIo.io)).toBe(EXIT_OK);
+    const skillStdout = skillStdoutIo.out.join('\n');
+    expect(skillStdout).toContain('mcp-nginx-proxy-manager');
     expect(await runCliAsync(['install-skill', '--dir', skillDir], io1.io)).toBe(EXIT_OK);
-    expect(fs.statSync(path.join(skillDir, 'SKILL.md')).mode & 0o777).toBe(0o600);
+    const skillFile = path.join(skillDir, 'SKILL.md');
+    expect(fs.statSync(skillFile).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(skillFile, 'utf8')).toBe(skillStdout);
 
-    expect(await runCliAsync(['mcp-config'], io1.io)).toBe(EXIT_OK);
-    expect(await runCliAsync(['print-config'], io1.io)).toBe(EXIT_OK);
+    const mcpCfgIo = createIo();
+    expect(await runCliAsync(['mcp-config'], mcpCfgIo.io)).toBe(EXIT_OK);
+    const mcpCfgJson = JSON.parse(mcpCfgIo.out.join('\n')) as {
+      mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
+    };
+    const npmEntry = mcpCfgJson.mcpServers['nginx-proxy-manager'];
+    expect(npmEntry?.command).toBe('npx');
+    expect(npmEntry?.args).toEqual(['-y', PACKAGE_NAME, 'serve', '--stdio']);
+    expect(npmEntry?.env.NPM_TOOLSET_PROFILE).toBe('sre-ro');
+    expect(npmEntry?.env.NPM_ALLOW_WRITES).toBe('false');
+
+    const printCfgIo = createIo();
+    expect(await runCliAsync(['print-config'], printCfgIo.io)).toBe(EXIT_OK);
+    expect(JSON.parse(printCfgIo.out.join('\n'))).toEqual(mcpCfgJson);
+
     expect(await runCliAsync(['upgrade', '--offline'], io1.io)).toBe(EXIT_OK);
-    expect(await runCliAsync(['uninstall'], io1.io)).toBe(EXIT_OK);
+
+    const uninstallIo = createIo();
+    expect(await runCliAsync(['uninstall'], uninstallIo.io)).toBe(EXIT_OK);
+    expect(uninstallIo.out.join('\n')).toContain(`npm uninstall -g ${PACKAGE_NAME}`);
+    expect(uninstallIo.out.join('\n')).toContain('~/.config/mcp-nginx-proxy-manager/');
 
     for (const sh of ['bash', 'zsh', 'fish']) {
       const shIo = createIo();
@@ -154,6 +178,73 @@ describe('REQ-024 & REQ-030: Complete 9-Subcommand Async CLI Lifecycle, --from-s
     const liveOfflineIo = createIo({ deps: { clientDeps: { fetchFn: fake.createFetch() } } });
     expect(await runCliAsync(['doctor', '--live', '--offline'], liveOfflineIo.io)).toBe(EXIT_OK);
     expect(JSON.parse(liveOfflineIo.out[0]!).docs_reachable).toBe('skipped_offline');
+
+    // doctor fails closed on corrupt RBAC YAML
+    const dir = makeTempDir();
+    const corruptRbac = path.join(dir, 'corrupt-rbac.yaml');
+    fs.writeFileSync(corruptRbac, 'tokens: []\n', { mode: 0o600 });
+    const badRbacDoctorIo = createIo({
+      env: {
+        NPM_URL: 'http://npm.protected.local:81',
+        NPM_EMAIL: 'agent@example.com',
+        NPM_PASSWORD: 'correct-secret',
+        MCP_RBAC_TOKENS_FILE: corruptRbac,
+      },
+    });
+    expect(await runCliAsync(['doctor'], badRbacDoctorIo.io)).toBe(EXIT_CONFIG);
+
+    // doctor --live reports partial outage across 2-instance fleet (1 reachable + 1 down -> EXIT_NETWORK)
+    const fleetFile = path.join(dir, 'fleet-2.yaml');
+    fs.writeFileSync(
+      fleetFile,
+      [
+        'default_instance: ok-node',
+        'instances:',
+        '  ok-node:',
+        '    url: http://ok.npm.local:81',
+        '    email: agent@example.com',
+        '    password_env: NPM_PW',
+        '  down-node:',
+        '    url: http://down.npm.local:81',
+        '    email: agent@example.com',
+        '    password_env: NPM_PW',
+      ].join('\n'),
+      { mode: 0o600 }
+    );
+    const okFetch = fake.createFetch();
+    const partialOutageIo = createIo({
+      env: { NPM_INVENTORY_FILE: fleetFile, NPM_PW: 'correct-secret' },
+      deps: {
+        clientDeps: {
+          fetchFn: async (input, init) => {
+            let url: string;
+            if (typeof input === 'string') {
+              url = input;
+            } else if (input instanceof URL) {
+              url = input.toString();
+            } else {
+              url = input.url;
+            }
+            if (url.includes('down.npm.local')) {
+              throw new Error('ECONNREFUSED down node');
+            }
+            return okFetch(input, init);
+          },
+        },
+        docsDnsLookupFn: PUBLIC_DNS,
+        docsFetchFn: async () => new Response('<urlset></urlset>', { status: 200 }),
+      },
+    });
+    expect(await runCliAsync(['doctor', '--live'], partialOutageIo.io)).toBe(EXIT_NETWORK);
+    const partialJson = JSON.parse(partialOutageIo.out[0]!) as {
+      status: string;
+      instance_count: number;
+      live_probes: Array<{ id: string; reachable: boolean; error?: string }>;
+    };
+    expect(partialJson.status).toBe('degraded');
+    expect(partialJson.instance_count).toBe(2);
+    expect(partialJson.live_probes.find((p) => p.id === 'ok-node')?.reachable).toBe(true);
+    expect(partialJson.live_probes.find((p) => p.id === 'down-node')?.reachable).toBe(false);
   });
 
   it('REQ-024 & REQ-037 runs export-compliance (--from-snapshot & live) and serve (--check, --stdio, --http)', async () => {
@@ -286,16 +377,37 @@ describe('REQ-024 & REQ-030: Complete 9-Subcommand Async CLI Lifecycle, --from-s
     expect(await runCliAsync(['serve', '--stdio'], httpStartIo.io)).toBe(EXIT_OK);
     expect(startedRuntimeMode).toBe('stdio');
 
-    // Invalid --port flag fails closed
+    // serve --help / -h prints usage and exits 0 without launching stdio/http runtime
+    let helpStarted = false;
+    const serveHelpIo = createIo({
+      startRuntime: async (opts) => {
+        helpStarted = true;
+        return { mode: opts.mode, close: async () => undefined };
+      },
+    });
+    expect(await runCliAsync(['serve', '--help'], serveHelpIo.io)).toBe(EXIT_OK);
+    expect(serveHelpIo.out.join('\n')).toContain('Usage:');
+    expect(await runCliAsync(['serve', '-h'], serveHelpIo.io)).toBe(EXIT_OK);
+    expect(helpStarted).toBe(false);
+
+    // Invalid --port flag (whitespace & out-of-range, including with --check) fails closed
     expect(await runCliAsync(['serve', '--http', '--port', '99999'], httpStartIo.io)).toBe(
       EXIT_CONFIG
     );
+    expect(await runCliAsync(['serve', '--http', '--port', ' '], httpStartIo.io)).toBe(EXIT_CONFIG);
+    expect(await runCliAsync(['serve', '--http', '--check', '--port=99999'], httpCheckOk.io)).toBe(
+      EXIT_CONFIG
+    );
 
-    // isInvokedDirectly & attachGracefulShutdown coverage
+    // isInvokedDirectly & attachGracefulShutdown coverage (deterministic Promise latches)
     expect(isInvokedDirectly(import.meta.url, undefined)).toBe(false);
     expect(isInvokedDirectly(import.meta.url, path.join(dir, 'nonexistent.js'))).toBe(false);
     const doneCodes: number[] = [];
     let closeCalls = 0;
+    let resolveOkLatch!: () => void;
+    const okLatch = new Promise<void>((resolve) => {
+      resolveOkLatch = resolve;
+    });
     const detachOk = attachGracefulShutdown(
       {
         mode: 'stdio',
@@ -303,16 +415,23 @@ describe('REQ-024 & REQ-030: Complete 9-Subcommand Async CLI Lifecycle, --from-s
           closeCalls += 1;
         },
       },
-      (code) => doneCodes.push(code)
+      (code) => {
+        doneCodes.push(code);
+        resolveOkLatch();
+      }
     );
     process.emit('SIGTERM', 'SIGTERM');
     process.emit('SIGINT', 'SIGINT');
-    await new Promise((r) => setTimeout(r, 15));
+    await okLatch;
     detachOk();
     expect(closeCalls).toBe(1);
     expect(doneCodes).toEqual([EXIT_OK]);
 
     const errCodes: number[] = [];
+    let resolveErrLatch!: () => void;
+    const errLatch = new Promise<void>((resolve) => {
+      resolveErrLatch = resolve;
+    });
     const detachErr = attachGracefulShutdown(
       {
         mode: 'stdio',
@@ -320,18 +439,33 @@ describe('REQ-024 & REQ-030: Complete 9-Subcommand Async CLI Lifecycle, --from-s
           throw new Error('close failed');
         },
       },
-      (code) => errCodes.push(code)
+      (code) => {
+        errCodes.push(code);
+        resolveErrLatch();
+      }
     );
     process.emit('SIGINT', 'SIGINT');
-    await new Promise((r) => setTimeout(r, 15));
+    await errLatch;
     detachErr();
     expect(errCodes).toEqual([EXIT_RUNTIME]);
 
+    // handleCliError redacts Bearer tokens in both NpmMcpError and generic Error messages
     const boomIo = createIo({
       startRuntime: async () => {
-        throw new Error('unexpected crash');
+        throw new Error('unexpected crash Bearer secret-token-1234567890');
       },
     });
     expect(await runCliAsync(['serve', '--stdio'], boomIo.io)).toBe(EXIT_RUNTIME);
+    expect(boomIo.err.join('\n')).toContain('[REDACTED]');
+    expect(boomIo.err.join('\n')).not.toContain('secret-token-1234567890');
+
+    const mcpErrIo = createIo({
+      startRuntime: async () => {
+        throw new NpmConfigError('bad header Bearer secret-mcp-9876543210');
+      },
+    });
+    expect(await runCliAsync(['serve', '--stdio'], mcpErrIo.io)).toBe(EXIT_CONFIG);
+    expect(mcpErrIo.err.join('\n')).toContain('[REDACTED]');
+    expect(mcpErrIo.err.join('\n')).not.toContain('secret-mcp-9876543210');
   });
 });

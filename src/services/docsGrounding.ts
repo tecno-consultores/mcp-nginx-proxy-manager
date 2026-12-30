@@ -289,6 +289,9 @@ async function loadGuideIndex(
 }
 
 function scoreTitleMatch(titleLower: string, queryLower: string): number {
+  if (queryLower.length === 0) {
+    return 0;
+  }
   if (titleLower === queryLower) {
     return 100;
   }
@@ -548,7 +551,6 @@ function stripHtmlTags(html: string): string {
 function decodeHtmlEntities(text: string): string {
   return text
     .replaceAll('&nbsp;', ' ')
-    .replaceAll('&amp;', '&')
     .replaceAll('&lt;', '<')
     .replaceAll('&gt;', '>')
     .replaceAll('&quot;', '"')
@@ -557,6 +559,7 @@ function decodeHtmlEntities(text: string): string {
     .replaceAll('&#34;', '"')
     .replaceAll('&#x2f;', '/')
     .replaceAll('&#x2F;', '/')
+    .replaceAll('&amp;', '&')
     .replaceAll('\u200b', '');
 }
 
@@ -587,8 +590,13 @@ export function extractReadableDocText(rawBody: string): string {
     .join('\n');
 }
 
+function clampDocMaxChars(raw: number | undefined): number {
+  return Math.min(Math.max(256, raw ?? 8000), 32_000);
+}
+
 async function resolveApiTopic(
   ref: string,
+  maxChars: number,
   deps: DocsGroundingDeps
 ): Promise<Record<string, unknown>> {
   const apiIndex = await loadApiIndex(deps);
@@ -598,11 +606,14 @@ async function resolveApiTopic(
       entry.url.toLowerCase().includes(needle) ||
       (entry.apiPath?.toLowerCase().includes(needle) ?? false)
   );
-  const content = JSON.stringify(matches, null, 2);
+  const rawContent = JSON.stringify(matches, null, 2);
+  const clampedMax = clampDocMaxChars(maxChars);
+  const truncated = rawContent.length > clampedMax;
+  const content = truncated ? rawContent.slice(0, clampedMax) : rawContent;
   return {
     url: ref,
     source: apiIndex.source,
-    truncated: false,
+    truncated,
     character_count: content.length,
     content,
   };
@@ -624,11 +635,11 @@ export async function getNpmDocTopic(
   deps: DocsGroundingDeps = {}
 ): Promise<Record<string, unknown>> {
   const trimmed = params.doc_path_or_url.trim();
+  const maxChars = clampDocMaxChars(params.max_characters);
   if (trimmed.startsWith('api:')) {
-    return resolveApiTopic(trimmed, deps);
+    return resolveApiTopic(trimmed, maxChars, deps);
   }
   const url = assertAllowedDocsUrl(trimmed);
-  const maxChars = Math.min(Math.max(256, params.max_characters ?? 8000), 32_000);
   const res = await safeExternalFetch(url, {
     timeoutMs: 10_000,
     maxBytes: 1024 * 1024,

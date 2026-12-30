@@ -34,6 +34,7 @@ import {
   NpmMcpError,
 } from './security/errors.js';
 import { prepareHttpAuthConfig } from './security/rbac.js';
+import { redactErrorMessage } from './security/redactor.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from './version.js';
 
 export { CLI_SUBCOMMANDS, formatInventoryTemplate };
@@ -130,19 +131,34 @@ function handleStaticSyncCommand(cmd: string, args: readonly string[], io: CliIo
   return fn ? fn() : null;
 }
 
+const PORT_DIGITS_RE = /^\d+$/;
+
+function isValidCliPort(trimmed: string): boolean {
+  if (!PORT_DIGITS_RE.test(trimmed)) {
+    return false;
+  }
+  const port = Number(trimmed);
+  return port <= 65_535;
+}
+
 function parseOptionalPortFlag(args: readonly string[]): number | undefined {
   const raw = getFlagValue(args, '--port');
   if (raw === undefined) {
     return undefined;
   }
-  const port = Number(raw);
-  if (!Number.isInteger(port) || port < 0 || port > 65_535) {
+  const trimmed = raw.trim();
+  if (!isValidCliPort(trimmed)) {
     throw new NpmConfigError(`Invalid --port "${raw}" (expected integer 0..65535).`);
   }
-  return port;
+  return Number(trimmed);
 }
 
-function runServeCheck(mode: 'stdio' | 'http', io: CliIo): Promise<number> {
+function runServeCheck(
+  mode: 'stdio' | 'http',
+  args: readonly string[],
+  io: CliIo
+): Promise<number> {
+  parseOptionalPortFlag(args);
   loadRuntimeConfig(io.env);
   if (mode === 'http') {
     prepareHttpAuthConfig(loadHttpServerConfigFromEnv(io.env).auth);
@@ -179,10 +195,18 @@ async function launchServeRuntime(
   return EXIT_OK;
 }
 
-async function runServeCommand(args: readonly string[], io: CliIo): Promise<number> {
+function hasHelpFlag(args: readonly string[]): boolean {
+  return args.includes('--help') || args.includes('-h');
+}
+
+function runServeCommand(args: readonly string[], io: CliIo): Promise<number> {
+  if (hasHelpFlag(args)) {
+    io.stdout(formatHelpText());
+    return Promise.resolve(EXIT_OK);
+  }
   const mode = args.includes('--http') ? 'http' : 'stdio';
   if (args.includes('--check')) {
-    return runServeCheck(mode, io);
+    return runServeCheck(mode, args, io);
   }
   return launchServeRuntime(mode, args, io);
 }
@@ -234,10 +258,11 @@ function handleBareInvocation(io: CliIo): number {
 
 function handleCliError(error: unknown, io: CliIo): number {
   if (error instanceof NpmMcpError) {
-    io.stderr(`[${error.code}] ${error.message}`);
+    io.stderr(`[${error.code}] ${redactErrorMessage(error.message)}`);
     return error.exitCode;
   }
-  io.stderr(error instanceof Error ? error.message : String(error));
+  const raw = error instanceof Error ? error.message : String(error);
+  io.stderr(redactErrorMessage(raw));
   return EXIT_RUNTIME;
 }
 
@@ -285,7 +310,12 @@ if (isInvokedDirectly(import.meta.url, process.argv[1])) {
       attachGracefulShutdown(running);
     },
   }).then((code) => {
-    if (process.argv[2] !== 'serve' || process.argv.includes('--check') || code !== EXIT_OK) {
+    if (
+      process.argv[2] !== 'serve' ||
+      process.argv.includes('--check') ||
+      hasHelpFlag(process.argv.slice(3)) ||
+      code !== EXIT_OK
+    ) {
       process.exit(code);
     }
   });

@@ -9,7 +9,7 @@ import {
   sanitizeCreatePayload,
   type MutableResourceKind,
 } from '../client/versionCompat.js';
-import { NpmValidationError } from '../security/errors.js';
+import { NpmApiError, NpmValidationError } from '../security/errors.js';
 import { resolveConfinedOutputPath, writeAtomicFile0600 } from '../security/fileGuard.js';
 import {
   assertAccountMutationAllowed,
@@ -23,7 +23,6 @@ import {
   assertStreamTargetClear,
   assertWriteGates,
   GuardrailRefusalError,
-  type DependencyKind,
   type HostFamily,
 } from '../security/guardrails.js';
 import {
@@ -361,10 +360,10 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       inputSchema: {
         ...instanceOpt,
         id: z.number().int().min(1).optional(),
-        domain_names: z.array(z.string().min(1)).min(1),
-        forward_http_code: z.number().int(),
-        forward_scheme: z.enum(['auto', 'http', 'https']),
-        forward_domain_name: z.string().min(1),
+        domain_names: z.array(z.string().min(1)).min(1).optional(),
+        forward_http_code: z.number().int().optional(),
+        forward_scheme: z.enum(['auto', 'http', 'https']).optional(),
+        forward_domain_name: z.string().min(1).optional(),
         preserve_path: z.boolean().optional(),
         certificate_id: z.number().int().min(0).optional(),
         ssl_forced: z.boolean().optional(),
@@ -384,7 +383,7 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       inputSchema: {
         ...instanceOpt,
         id: z.number().int().min(1).optional(),
-        domain_names: z.array(z.string().min(1)).min(1),
+        domain_names: z.array(z.string().min(1)).min(1).optional(),
         certificate_id: z.number().int().min(0).optional(),
         ssl_forced: z.boolean().optional(),
         advanced_config: z.string().optional(),
@@ -402,11 +401,11 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       inputSchema: {
         ...instanceOpt,
         id: z.number().int().min(1).optional(),
-        incoming_port: z.number().int().min(1).max(65535),
-        forwarding_host: z.string().min(1),
-        forwarding_port: z.number().int().min(1).max(65535),
-        tcp_forwarding: z.boolean(),
-        udp_forwarding: z.boolean(),
+        incoming_port: z.number().int().min(1).max(65535).optional(),
+        forwarding_host: z.string().min(1).optional(),
+        forwarding_port: z.number().int().min(1).max(65535).optional(),
+        tcp_forwarding: z.boolean().optional(),
+        udp_forwarding: z.boolean().optional(),
         certificate_id: z.number().int().min(0).optional(),
         dry_run: z.boolean().optional(),
       },
@@ -422,7 +421,7 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       inputSchema: {
         ...instanceOpt,
         id: z.number().int().min(1).optional(),
-        name: z.string().min(1),
+        name: z.string().min(1).optional(),
         satisfy_any: z.boolean().optional(),
         pass_auth: z.boolean().optional(),
         items: z.array(z.object({ username: z.string().min(1), password: z.string() })).optional(),
@@ -438,6 +437,7 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
 }
 
 const REDIR_OPTIONAL_FIELDS = [
+  'forward_scheme',
   'preserve_path',
   'certificate_id',
   'ssl_forced',
@@ -445,95 +445,162 @@ const REDIR_OPTIONAL_FIELDS = [
   'advanced_config',
 ] as const;
 
+function assertCreateRequiredFields(
+  args: Record<string, unknown>,
+  requiredFields: readonly string[],
+  resource: string
+): void {
+  if (args.id !== undefined) {
+    return;
+  }
+  const missing = requiredFields.filter((field) => args[field] === undefined);
+  if (missing.length > 0) {
+    throw new NpmValidationError(`Creating ${resource} requires field(s): ${missing.join(', ')}`);
+  }
+}
+
+function applyOptionalDomainNames(
+  ctx: ToolRuntimeContext,
+  client: ReturnType<ToolRuntimeContext['getClient']>,
+  rawDomains: unknown,
+  family: 'redirection-hosts' | 'dead-hosts'
+): Record<string, unknown> {
+  if (rawDomains === undefined) {
+    return {};
+  }
+  const domains = validateDomainNames(rawDomains as string[]);
+  assertIncomingProtectedDomainsClear(ctx.runtime, client.config, domains, family);
+  return { domain_names: domains };
+}
+
+function pickValidatedRedirectFields(args: Record<string, unknown>): Record<string, unknown> {
+  const out = pickDefinedFields(args, REDIR_OPTIONAL_FIELDS);
+  if (args.forward_http_code !== undefined) {
+    out.forward_http_code = validateRedirectCode(args.forward_http_code as number);
+  }
+  if (args.forward_domain_name !== undefined) {
+    out.forward_domain_name = validateForwardDomainName(args.forward_domain_name as string);
+  }
+  return out;
+}
+
 async function executeRedirectionUpsert(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
-  const domains = validateDomainNames(args.domain_names as string[]);
-  validateRedirectCode(args.forward_http_code as number);
-  const forwardDomain = validateForwardDomainName(args.forward_domain_name as string);
+  assertCreateRequiredFields(
+    args,
+    ['domain_names', 'forward_http_code', 'forward_scheme', 'forward_domain_name'],
+    'redirection-hosts'
+  );
   assertAdvancedConfigAllowed(ctx.runtime, args.advanced_config as string | undefined);
   const client = ctx.getClient(args.instance as string | undefined);
-  assertIncomingProtectedDomainsClear(ctx.runtime, client.config, domains, 'redirection-hosts');
-  const isUpdate = args.id !== undefined;
   const base: Record<string, unknown> = {
-    domain_names: domains,
-    forward_http_code: args.forward_http_code,
-    forward_scheme: args.forward_scheme,
-    forward_domain_name: forwardDomain,
-    ...pickDefinedFields(args, REDIR_OPTIONAL_FIELDS),
+    ...applyOptionalDomainNames(ctx, client, args.domain_names, 'redirection-hosts'),
+    ...pickValidatedRedirectFields(args),
   };
-  const payload = isUpdate
-    ? base
-    : {
-        preserve_path: true,
-        certificate_id: 0,
-        ssl_forced: false,
-        block_exploits: true,
-        advanced_config: '',
-        meta: {},
-        ...base,
-      };
+  const payload =
+    args.id !== undefined
+      ? base
+      : {
+          preserve_path: true,
+          certificate_id: 0,
+          ssl_forced: false,
+          block_exploits: true,
+          advanced_config: '',
+          meta: {},
+          ...base,
+        };
   return finishResourceUpsert(ctx, 'redirection-hosts', args, payload);
 }
 
 const DEAD_OPTIONAL_FIELDS = ['certificate_id', 'ssl_forced', 'advanced_config'] as const;
 
 async function executeDeadHostUpsert(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
-  const domains = validateDomainNames(args.domain_names as string[]);
+  assertCreateRequiredFields(args, ['domain_names'], 'dead-hosts');
   assertAdvancedConfigAllowed(ctx.runtime, args.advanced_config as string | undefined);
   const client = ctx.getClient(args.instance as string | undefined);
-  assertIncomingProtectedDomainsClear(ctx.runtime, client.config, domains, 'dead-hosts');
-  const isUpdate = args.id !== undefined;
   const base: Record<string, unknown> = {
-    domain_names: domains,
+    ...applyOptionalDomainNames(ctx, client, args.domain_names, 'dead-hosts'),
     ...pickDefinedFields(args, DEAD_OPTIONAL_FIELDS),
   };
-  const payload = isUpdate
-    ? base
-    : { certificate_id: 0, ssl_forced: false, advanced_config: '', meta: {}, ...base };
+  const payload =
+    args.id !== undefined
+      ? base
+      : { certificate_id: 0, ssl_forced: false, advanced_config: '', meta: {}, ...base };
   return finishResourceUpsert(ctx, 'dead-hosts', args, payload);
 }
 
+const STREAM_FIELDS = [
+  'incoming_port',
+  'forwarding_host',
+  'forwarding_port',
+  'tcp_forwarding',
+  'udp_forwarding',
+  'certificate_id',
+] as const;
+
+function validateOptionalStreamFields(
+  ctx: ToolRuntimeContext,
+  client: ReturnType<ToolRuntimeContext['getClient']>,
+  args: Record<string, unknown>
+): void {
+  if (args.incoming_port !== undefined) {
+    validatePort(args.incoming_port as number, 'incoming_port');
+  }
+  if (args.forwarding_host !== undefined) {
+    validateHostOrIp(args.forwarding_host as string, 'forwarding_host');
+    assertStreamTargetClear(ctx.runtime, client.config, args.forwarding_host, 'streams');
+  }
+  if (args.forwarding_port !== undefined) {
+    validatePort(args.forwarding_port as number, 'forwarding_port');
+  }
+}
+
 async function executeStreamUpsert(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
-  validatePort(args.incoming_port as number, 'incoming_port');
-  validateHostOrIp(args.forwarding_host as string, 'forwarding_host');
-  validatePort(args.forwarding_port as number, 'forwarding_port');
-  if (args.tcp_forwarding !== true && args.udp_forwarding !== true) {
+  assertCreateRequiredFields(
+    args,
+    ['incoming_port', 'forwarding_host', 'forwarding_port', 'tcp_forwarding', 'udp_forwarding'],
+    'streams'
+  );
+  const client = ctx.getClient(args.instance as string | undefined);
+  validateOptionalStreamFields(ctx, client, args);
+  if (args.tcp_forwarding === false && args.udp_forwarding === false) {
     throw new GuardrailRefusalError({
       control: 'STREAM_PROTOCOL',
       message: 'At least one of tcp_forwarding or udp_forwarding must be true.',
       remedy: 'Enable tcp_forwarding and/or udp_forwarding.',
     });
   }
-  const client = ctx.getClient(args.instance as string | undefined);
-  assertStreamTargetClear(ctx.runtime, client.config, args.forwarding_host, 'streams');
-  const isUpdate = args.id !== undefined;
-  const base: Record<string, unknown> = {
-    incoming_port: args.incoming_port,
-    forwarding_host: args.forwarding_host,
-    forwarding_port: args.forwarding_port,
-    tcp_forwarding: args.tcp_forwarding,
-    udp_forwarding: args.udp_forwarding,
-    ...pickDefinedFields(args, ['certificate_id']),
-  };
-  const payload = isUpdate ? base : { certificate_id: 0, meta: {}, ...base };
+  const base = pickDefinedFields(args, STREAM_FIELDS);
+  const payload = args.id !== undefined ? base : { certificate_id: 0, meta: {}, ...base };
   return finishResourceUpsert(ctx, 'streams', args, payload);
 }
 
-const ACCESS_LIST_OPTIONAL_FIELDS = ['satisfy_any', 'pass_auth', 'items', 'clients'] as const;
+const ACCESS_LIST_OPTIONAL_FIELDS = [
+  'name',
+  'satisfy_any',
+  'pass_auth',
+  'items',
+  'clients',
+] as const;
 
-async function executeAccessListUpsert(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
-  const clients = args.clients as { address: string; directive: 'allow' | 'deny' }[] | undefined;
+function validateAccessListClients(
+  clients: readonly { readonly address: string }[] | undefined
+): void {
   for (const c of clients ?? []) {
     validateIpOrCidr(c.address);
   }
-  const isUpdate = args.id !== undefined;
-  const base: Record<string, unknown> = {
-    name: args.name,
-    ...pickDefinedFields(args, ACCESS_LIST_OPTIONAL_FIELDS),
-  };
-  const payload = isUpdate
-    ? base
-    : { satisfy_any: false, pass_auth: false, items: [], clients: [], ...base };
+}
+
+async function executeAccessListUpsert(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
+  assertCreateRequiredFields(args, ['name'], 'access-lists');
+  validateAccessListClients(
+    args.clients as { address: string; directive: 'allow' | 'deny' }[] | undefined
+  );
+  const base = pickDefinedFields(args, ACCESS_LIST_OPTIONAL_FIELDS);
   const id = args.id as number | undefined;
+  const payload =
+    id !== undefined
+      ? base
+      : { satisfy_any: false, pass_auth: false, items: [], clients: [], ...base };
   const client = ctx.getClient(args.instance as string | undefined);
   if (id !== undefined) {
     await assertProtectedDependentsClear(client, ctx.runtime, 'access-lists', id);
@@ -799,6 +866,24 @@ async function executeDownloadCertTool(
   };
 }
 
+async function executeTestHttpChallengeTool(
+  ctx: ToolRuntimeContext,
+  args: Record<string, unknown>
+): Promise<ToolExecutionOutput> {
+  const domains = validateDomainNames(args.domains as string[]);
+  if (domains.some((domain) => domain.startsWith('*.'))) {
+    throw new NpmValidationError('HTTP-01 challenge cannot validate wildcard domains');
+  }
+  const client = assertMutationAuthorized(ctx, args.instance as string | undefined);
+  const result = await client.post<Record<string, unknown>>('/nginx/certificates/test-http', {
+    domains,
+  });
+  return {
+    summary: `Tested HTTP-01 challenge for ${domains.length} domain(s).`,
+    data: { result },
+  };
+}
+
 function buildTlsOpsTools(): ToolSpec[] {
   return [
     {
@@ -842,17 +927,7 @@ function buildTlsOpsTools(): ToolSpec[] {
       group: 'tls-ops',
       annotations: WRITE_SAFE,
       inputSchema: { ...instanceOpt, domains: z.array(z.string().min(1)).min(1) },
-      execute: async (ctx, args) => {
-        const domains = validateDomainNames(args.domains as string[]);
-        const client = ctx.getClient(args.instance as string | undefined);
-        const result = await client.post<Record<string, unknown>>('/nginx/certificates/test-http', {
-          domains,
-        });
-        return {
-          summary: `Tested HTTP-01 challenge for ${domains.length} domain(s).`,
-          data: { result },
-        };
-      },
+      execute: async (ctx, args) => executeTestHttpChallengeTool(ctx, args),
     },
     {
       name: 'npm_download_certificate',
@@ -895,11 +970,15 @@ async function inspectDestructiveTarget(
   targetId: number
 ): Promise<Record<string, unknown>> {
   const client = ctx.getClient(instanceId);
-  if (resourcePath === '/nginx/certificates' || resourcePath === '/nginx/access-lists') {
-    const depKind = resourcePath.slice('/nginx/'.length) as DependencyKind;
-    await assertProtectedDependentsClear(client, ctx.runtime, depKind, targetId);
-    const query = resourcePath === '/nginx/access-lists' ? { expand: 'items,clients' } : undefined;
-    return client.get<Record<string, unknown>>(`${resourcePath}/${targetId}`, query);
+  if (resourcePath === '/nginx/certificates') {
+    await assertProtectedDependentsClear(client, ctx.runtime, 'certificates', targetId);
+    return assertLiveCertDomainsClear(client, ctx.runtime, targetId);
+  }
+  if (resourcePath === '/nginx/access-lists') {
+    await assertProtectedDependentsClear(client, ctx.runtime, 'access-lists', targetId);
+    return client.get<Record<string, unknown>>(`${resourcePath}/${targetId}`, {
+      expand: 'items,clients',
+    });
   }
   const family = resourcePath.slice('/nginx/'.length) as HostFamily;
   return assertProtectedDomainsClear(client, ctx.runtime, family, targetId);
@@ -1093,6 +1172,41 @@ async function rollbackDeletedResource(
   await client.post(resourcePath, sanitizeCreatePayload(kind, snap));
 }
 
+async function isResourceDeleted(
+  client: ReturnType<ToolRuntimeContext['getClient']>,
+  itemPath: string
+): Promise<boolean> {
+  try {
+    await client.get(itemPath);
+    return false;
+  } catch (err) {
+    if (err instanceof NpmApiError && err.status === 404) {
+      return true;
+    }
+    throw err;
+  }
+}
+
+async function rollbackDestructiveChange(
+  opts: {
+    readonly client: ReturnType<ToolRuntimeContext['getClient']>;
+    readonly action: string;
+    readonly resourcePath: string;
+    readonly itemPath: string;
+  },
+  snap: Record<string, unknown>
+): Promise<void> {
+  if (opts.action === 'disable') {
+    if (snap.enabled) {
+      await opts.client.post(`${opts.itemPath}/enable`);
+    }
+    return;
+  }
+  if (await isResourceDeleted(opts.client, opts.itemPath)) {
+    await rollbackDeletedResource(opts.client, opts.resourcePath, snap);
+  }
+}
+
 async function executeDestructivePlan(opts: {
   readonly client: ReturnType<ToolRuntimeContext['getClient']>;
   readonly action: string;
@@ -1107,13 +1221,16 @@ async function executeDestructivePlan(opts: {
       opts.action === 'disable'
         ? opts.client.post(`${itemPath}/disable`)
         : opts.client.delete(itemPath),
-    rollback: async (snap) => {
-      if (opts.action === 'disable') {
-        await opts.client.post(`${itemPath}/enable`);
-        return;
-      }
-      await rollbackDeletedResource(opts.client, opts.resourcePath, snap);
-    },
+    rollback: (snap) =>
+      rollbackDestructiveChange(
+        {
+          client: opts.client,
+          action: opts.action,
+          resourcePath: opts.resourcePath,
+          itemPath,
+        },
+        snap
+      ),
   });
 }
 

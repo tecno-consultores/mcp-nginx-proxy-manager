@@ -194,11 +194,10 @@ function parseKeyObjectSafely(pem: string): crypto.KeyObject {
   }
 }
 
-export function createJwtPublicKeyObject(
-  pem: string,
+export function assertStrongJwtPublicKey(
+  key: crypto.KeyObject,
   expectedAlg: JwtSupportedAlg
 ): crypto.KeyObject {
-  const key = parseKeyObjectSafely(pem);
   if (!isStrongJwtPublicKey(key, expectedAlg)) {
     throw new NpmSecurityError(
       `JWT public key does not meet cryptographic requirements for ${expectedAlg} (RSA >= 2048 or EC P-256).`,
@@ -206,6 +205,13 @@ export function createJwtPublicKeyObject(
     );
   }
   return key;
+}
+
+export function createJwtPublicKeyObject(
+  pem: string,
+  expectedAlg: JwtSupportedAlg
+): crypto.KeyObject {
+  return assertStrongJwtPublicKey(parseKeyObjectSafely(pem), expectedAlg);
 }
 
 function isAcceptableHeader(
@@ -217,7 +223,7 @@ function isAcceptableHeader(
 
 function resolveKeyObject(config: JwtVerifierConfig): crypto.KeyObject {
   if (config.publicKeyObject) {
-    return config.publicKeyObject;
+    return assertStrongJwtPublicKey(config.publicKeyObject, config.expectedAlg);
   }
   return createJwtPublicKeyObject(config.publicKeyPem ?? '', config.expectedAlg);
 }

@@ -10,6 +10,7 @@ const ALLOWED_REDIRECT_CODES = new Set([300, 301, 302, 303, 307, 308]);
 const ALLOWED_PATH_CHAR_RE = /^[A-Za-z0-9/._~%-]+$/;
 const LABEL_CHARS_RE = /^[a-z0-9-]+$/i;
 const DIGITS_ONLY_RE = /^\d+$/;
+const HEX_LABEL_RE = /^0x[0-9a-f]+$/i;
 const POSITIVE_INT_STR_RE = /^[1-9]\d*$/;
 const FORWARD_FORBIDDEN_RE = /[\s@'"$;{}\\]/;
 
@@ -28,7 +29,7 @@ export function hasControlCharacters(value: string): boolean {
 }
 
 export function validatePositiveId(value: number, field = 'id'): number {
-  if (!Number.isInteger(value) || value < 1) {
+  if (!Number.isSafeInteger(value) || value < 1) {
     throw new NpmValidationError(`${field} must be a positive integer`);
   }
   return value;
@@ -134,8 +135,12 @@ function assertValidHostLength(host: string): void {
   }
 }
 
-function isAllNumericDotted(labels: readonly string[]): boolean {
-  return labels.length > 1 && labels.every((label) => DIGITS_ONLY_RE.test(label));
+function isNumericIpv4Label(label: string): boolean {
+  return DIGITS_ONLY_RE.test(label) || HEX_LABEL_RE.test(label);
+}
+
+function isAllNumericInetAton(labels: readonly string[]): boolean {
+  return labels.every(isNumericIpv4Label);
 }
 
 export function validateHostname(value: string, allowWildcard = false): string {
@@ -145,7 +150,7 @@ export function validateHostname(value: string, allowWildcard = false): string {
   const host = stripWildcardPrefix(trimmed, allowWildcard);
   assertValidHostLength(host);
   const labels = host.split('.');
-  if (isAllNumericDotted(labels) || labels.some((label) => !isValidDnsLabel(label))) {
+  if (isAllNumericInetAton(labels) || labels.some((label) => !isValidDnsLabel(label))) {
     throw new NpmValidationError(`hostname "${value}" contains an invalid DNS label`);
   }
   return value;

@@ -22,7 +22,7 @@ import { DEFAULT_PROXY_DEFAULTS, type NpmInstanceConfig } from '../../src/config
 import { startMcpRuntime } from '../../src/runtime/bootstrap.js';
 import { NpmSecurityError, NpmTransportError } from '../../src/security/errors.js';
 import { createPinnedDnsAgent } from '../../src/security/ssrfGuard.js';
-import { defaultTlsProbe } from '../../src/services/diagnose.js';
+import { defaultTlsProbe, verifyTlsDeployment } from '../../src/services/diagnose.js';
 import { evaluateAuditSnapshot } from '../../src/services/securityAudit.js';
 import { PACKAGE_VERSION } from '../../src/version.js';
 import { FakeNpmServer } from '../fakeNpmServer.js';
@@ -470,10 +470,48 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
     await new Promise<void>((resolve) => blackhole.listen(0, '127.0.0.1', resolve));
     const bhPort = (blackhole.address() as net.AddressInfo).port;
 
+    const earlyCloseSockets = new Set<net.Socket>();
+    const earlyCloseSrv = net.createServer((sock) => {
+      earlyCloseSockets.add(sock);
+      sock.once('close', () => earlyCloseSockets.delete(sock));
+      sock.resume();
+      sock.end();
+    });
+    await new Promise<void>((resolve) => earlyCloseSrv.listen(0, '127.0.0.1', resolve));
+    const earlyClosePort = (earlyCloseSrv.address() as net.AddressInfo).port;
+
+    const fake = new FakeNpmServer();
+    const pinnedClient = new NpmClient(
+      makeRealInstance({ url: 'http://127.0.0.1:81', allowWrites: false }),
+      { fetchFn: fake.createFetch() }
+    );
+
     try {
       const liveProbe = await defaultTlsProbe('127.0.0.1', 'localhost', tlsPort, 2000);
       expect(liveProbe.authorized).toBe(false);
       expect(liveProbe.error).toMatch(/self-signed|unable to verify/i);
+
+      const defaultOptsProbe = await defaultTlsProbe('127.0.0.1', 'localhost', tlsPort, {});
+      expect(defaultOptsProbe.authorized).toBe(false);
+
+      // R2-PB-03: verifyTlsDeployment pins DNS lookup records into tls.connect (no DNS rebinding TOCTOU)
+      const pinnedRes = await verifyTlsDeployment(pinnedClient, {
+        certificateId: 1,
+        domain: 'app.example.com',
+        probeHost: 'pinned-rebind-test.invalid',
+        port: tlsPort,
+        timeoutMs: 2000,
+        dnsLookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+      });
+      expect(pinnedRes.status).toBe('tls_connection_failed');
+      expect(String(pinnedRes.detail)).toMatch(/self-signed|unable to verify/i);
+
+      // Early TCP close before TLS handshake settles immediately without hanging until timeout
+      const tClose = Date.now();
+      const closedProbe = await defaultTlsProbe('127.0.0.1', 'localhost', earlyClosePort, 2000);
+      expect(closedProbe.authorized).toBe(false);
+      expect(closedProbe.error).toBeTruthy();
+      expect(Date.now() - tClose).toBeLessThan(1500);
 
       const t0 = Date.now();
       const timedOut = await defaultTlsProbe('127.0.0.1', 'localhost', bhPort, 250);
@@ -482,11 +520,16 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
       expect(timedOut.error).toMatch(/timed out/i);
       expect(elapsed).toBeLessThan(2000);
     } finally {
+      await pinnedClient.close();
       for (const s of bhSockets) {
+        s.destroy();
+      }
+      for (const s of earlyCloseSockets) {
         s.destroy();
       }
       await new Promise<void>((resolve) => tlsSrv.close(() => resolve()));
       await new Promise<void>((resolve) => blackhole.close(() => resolve()));
+      await new Promise<void>((resolve) => earlyCloseSrv.close(() => resolve()));
     }
   });
 

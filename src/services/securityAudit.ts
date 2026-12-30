@@ -4,6 +4,7 @@
 import type { NpmClient } from '../client/npmClient.js';
 import { isVersionAtLeast, type NpmVersionTuple } from '../client/versionCompat.js';
 import { NpmValidationError } from '../security/errors.js';
+import { canonicalizeIpLiteral } from '../security/ipCidr.js';
 
 export type AuditSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
 export type AuditStatus = 'PASS' | 'FAIL';
@@ -41,7 +42,24 @@ export interface AuditSnapshot {
   readonly nowMs: number;
 }
 
-const OPEN_WILDCARD_ADDRESSES = new Set(['all', '0.0.0.0/0', '::/0']);
+function hasNonEmptyString(val: unknown): boolean {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+function locationHasAdvancedConfig(loc: unknown): boolean {
+  return Boolean(
+    loc &&
+    typeof loc === 'object' &&
+    hasNonEmptyString((loc as Record<string, unknown>).advanced_config)
+  );
+}
+
+function hostHasAdvancedConfig(host: Record<string, unknown>): boolean {
+  if (hasNonEmptyString(host.advanced_config)) {
+    return true;
+  }
+  return Array.isArray(host.locations) && host.locations.some(locationHasAdvancedConfig);
+}
 
 function makeCheck(
   meta: {
@@ -134,11 +152,7 @@ function evaluateProxyHostChecks(snap: AuditSnapshot): SecurityCheckResult[] {
         title: 'No unaudited advanced_config on proxy hosts',
         severity: 'MEDIUM',
       },
-      idsOf(
-        active.filter(
-          (h) => typeof h.advanced_config === 'string' && h.advanced_config.trim().length > 0
-        )
-      ),
+      idsOf(active.filter(hostHasAdvancedConfig)),
       'Proxy host embeds custom raw Nginx directives.'
     ),
     makeCheck(
@@ -232,15 +246,27 @@ function trimLowerString(val: unknown): string {
   return typeof val === 'string' ? val.trim().toLowerCase() : '';
 }
 
+function isZeroPrefixCidr(address: string): boolean {
+  const slash = address.indexOf('/');
+  if (slash === -1) {
+    return false;
+  }
+  const ipPart = address.slice(0, slash);
+  const prefixPart = address.slice(slash + 1).trim();
+  return prefixPart === '0' && canonicalizeIpLiteral(ipPart) !== null;
+}
+
+function isOpenWildcardAddress(address: string): boolean {
+  return address === 'all' || isZeroPrefixCidr(address);
+}
+
 function isWildcardAllowClient(raw: unknown): boolean {
   if (!raw || typeof raw !== 'object') {
     return false;
   }
   const c = raw as { directive?: unknown; address?: unknown };
-  return (
-    trimLowerString(c.directive) === 'allow' &&
-    OPEN_WILDCARD_ADDRESSES.has(trimLowerString(c.address))
-  );
+  const address = trimLowerString(c.address);
+  return trimLowerString(c.directive) === 'allow' && isOpenWildcardAddress(address);
 }
 
 function hasOpenWildcardAllowRule(al: Record<string, unknown>): boolean {
@@ -337,7 +363,9 @@ function evaluatePlatformChecks(snap: AuditSnapshot): SecurityCheckResult[] {
     typeof defaultSite?.value === 'string' ? defaultSite.value : 'congratulations';
   const unsafeDefault = defaultSiteValue === 'congratulations' ? ['default-site'] : [];
   const outdatedVersion = isVersionAtLeast(snap.version, 2, 17) ? [] : ['npm-version'];
-  const deadNoTls = idsOf(enabledHosts(snap.deadHosts).filter((d) => !d.certificate_id));
+  const deadNoTls = idsOf(
+    enabledHosts(snap.deadHosts).filter((d) => toPosInt(d.certificate_id) === 0)
+  );
   return [
     makeCheck(
       {

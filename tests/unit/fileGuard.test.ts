@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Tecno Consultores
 
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -87,6 +88,28 @@ describe('REQ-002 & REQ-031: Secure File Guard (0600, Anti-Symlink, NPM_OUTPUT_D
       'SYMLINK_BLOCKED',
       /Parent directory contains a symlink/
     );
+
+    // Missing parent directory maps ENOENT cleanly to NpmSecurityError('FILE_NOT_FOUND')
+    const missingParentTarget = path.join(dir, 'no-such-parent', 'secret.yaml');
+    expectSecCode(
+      () => assertSecureFile(missingParentTarget),
+      'FILE_NOT_FOUND',
+      /parent directory not found/i
+    );
+    expectSecCode(
+      () => readSecureTextFile(missingParentTarget),
+      'FILE_NOT_FOUND',
+      /parent directory not found/i
+    );
+    // Non-ENOENT parent error (ENOTDIR through regular file) propagates cleanly
+    expect(() => readSecureTextFile(path.join(real, 'nested', 'secret.yaml'))).toThrow();
+
+    // Real POSIX FIFO (named pipe) with 0600 fails closed immediately without blocking (O_NONBLOCK)
+    const fifoPath = path.join(dir, 'named.fifo');
+    execFileSync('mkfifo', [fifoPath]);
+    fs.chmodSync(fifoPath, 0o600);
+    expectSecCode(() => assertSecureFile(fifoPath), 'NOT_A_FILE', /not a regular file/);
+    expectSecCode(() => readSecureTextFile(fifoPath), 'NOT_A_FILE', /not a regular file/);
   });
 
   it('REQ-031 confines paths strictly inside NPM_OUTPUT_DIR and writes atomic 0600 files/buffers with O_NOFOLLOW', () => {

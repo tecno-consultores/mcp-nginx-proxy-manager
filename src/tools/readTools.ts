@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Tecno Consultores
 
+import * as path from 'node:path';
 import { z } from 'zod';
 import type { NpmClient, QueryParams } from '../client/npmClient.js';
 import type { RuntimeConfig } from '../config/inventory.js';
 import { fetchAdaptiveLogSources, fetchAdaptiveLogTail } from '../logs/nginxLogReader.js';
+import { NpmSecurityError } from '../security/errors.js';
 import { resolveConfinedOutputPath } from '../security/fileGuard.js';
 import { assertAuditScopeAllowed } from '../security/guardrails.js';
 import { validatePositiveId } from '../security/validators.js';
@@ -394,10 +396,23 @@ function resolveOptionalConfinedFile(
   return resolveConfinedOutputPath({ outputDir, requestedPath: raw });
 }
 
+function resolveDiffPublicKey(ctx: ToolRuntimeContext, rawArg: unknown): string | undefined {
+  const argPubKey = resolveOptionalConfinedFile(ctx.runtime.outputDir, rawArg);
+  const pinned = ctx.runtime.baselinePubkeyPath;
+  if (pinned === undefined) {
+    return argPubKey;
+  }
+  if (argPubKey !== undefined && argPubKey !== path.resolve(pinned)) {
+    throw new NpmSecurityError(
+      'Cannot override administrator-pinned NPM_BASELINE_PUBKEY_PATH.',
+      'PUBKEY_OVERRIDE_FORBIDDEN'
+    );
+  }
+  return pinned;
+}
+
 function extractDiffOpts(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
-  const pubKey =
-    resolveOptionalConfinedFile(ctx.runtime.outputDir, args.ed25519_public_key_path) ??
-    ctx.runtime.baselinePubkeyPath;
+  const pubKey = resolveDiffPublicKey(ctx, args.ed25519_public_key_path);
   const sigPath = resolveOptionalConfinedFile(ctx.runtime.outputDir, args.signature_file_path);
   return {
     ...(typeof args.expected_sha256 === 'string' ? { expectedSha256: args.expected_sha256 } : {}),

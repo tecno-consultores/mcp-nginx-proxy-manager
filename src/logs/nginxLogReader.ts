@@ -68,10 +68,12 @@ function buildSafeLogPath(logDir: string, hostId: number, channel: 'access' | 'e
   return path.join(logDir, `proxy-host-${safeId}_${channel}.log`);
 }
 
+const LOG_OPEN_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+
 async function openNoFollowLogHandle(target: string): Promise<fs.promises.FileHandle> {
   const fileName = path.basename(target);
   try {
-    return await fs.promises.open(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    return await fs.promises.open(target, LOG_OPEN_FLAGS);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ELOOP') {

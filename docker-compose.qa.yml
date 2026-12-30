@@ -23,7 +23,7 @@ services:
       PNPM_HOME: /tmp/.pnpm
       pnpm_config_store_dir: /tmp/.pnpm-store
       pnpm_config_manage_package_manager_versions: 'false'
-      NODE_OPTIONS: '--max-old-space-size=4096'
+      NODE_OPTIONS: '--max-old-space-size=3072'
     volumes:
       - .:/app
     working_dir: /app

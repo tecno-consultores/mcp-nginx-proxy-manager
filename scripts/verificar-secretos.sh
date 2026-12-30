@@ -39,7 +39,7 @@ if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside
   while IFS= read -r env_candidate; do
     [ -z "${env_candidate}" ] && continue
     case "${env_candidate}" in
-      .env.example | */.env.example | *.example | *.template) continue ;;
+      *.example | *.template | *.sample) continue ;;
       *)
         echo "ERROR: Local secret file '${env_candidate}' is tracked in git!" >&2
         exit 1
@@ -73,7 +73,7 @@ docker run --rm --restart=no --network none \
   -v "${REPO_ROOT}:/app:ro" -w /app \
   "${TRIVY_IMAGE}" fs --scanners secret --severity HIGH,CRITICAL --exit-code 1 \
   --skip-files .env,.env.local,.env.deploy \
-  --skip-dirs node_modules,dist,coverage,.stryker-tmp,.git,reports,.agents/.cache \
+  --skip-dirs node_modules,dist,coverage,.stryker-tmp,.git,reports,.agents/.cache,graphify-out \
   /app
 
 echo "✅ [QA-11X] Secret scan clean (0 HIGH/CRITICAL findings)."

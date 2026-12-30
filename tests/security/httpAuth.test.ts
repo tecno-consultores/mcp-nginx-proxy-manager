@@ -5,14 +5,17 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NpmClient } from '../../src/client/npmClient.js';
+import { loadRuntimeConfig } from '../../src/config/inventory.js';
+import { loadHttpServerConfigFromEnv, startMcpRuntime } from '../../src/runtime/bootstrap.js';
 import { EXIT_SECURITY, NpmConfigError, NpmSecurityError } from '../../src/security/errors.js';
 import {
   HttpSlidingWindowRateLimiter,
   createNdjsonAuditSink,
   formatRedactedErrorLog,
 } from '../../src/security/httpSecurity.js';
-import { isIpInCidr, isLocalOrPrivateIp } from '../../src/security/ipCidr.js';
+import { isIpInCidr, isLocalOrPrivateIp, isValidCidrOrIp } from '../../src/security/ipCidr.js';
 import {
   createJwtPublicKeyObject,
   isStrongJwtPublicKey,
@@ -22,6 +25,7 @@ import {
 import {
   assertHttpAuthConfigured,
   authenticateHttpRequest,
+  parseScopedTokensYaml,
   prepareHttpAuthConfig,
   type HttpAuthConfig,
 } from '../../src/security/rbac.js';
@@ -114,6 +118,35 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
     expect(isIpInCidr('invalid', '10.0.0.0/8')).toBe(false);
     expect(isIpInCidr('invalid', 'invalid')).toBe(false);
     expect(isIpInCidr('2001::db8::1', '2001::/16')).toBe(false);
+
+    // isValidCidrOrIp strict CIDR & IP validation
+    for (const validCidr of [
+      '10.0.0.0/8',
+      '127.0.0.1',
+      '::ffff:10.0.0.0/104',
+      '::ffff:10.0.0.1',
+      '::1',
+      '::1/128',
+      'fc00::/7',
+      '::/0',
+    ]) {
+      expect(isValidCidrOrIp(validCidr), `valid ${validCidr}`).toBe(true);
+    }
+    for (const invalidCidr of [
+      '',
+      '   ',
+      '10.0.0.1/',
+      '10.0.0.0/33',
+      '10.0.0.0/-1',
+      '::ffff:10.0.0.0/16',
+      '::ffff:10.0.0.0/95',
+      '::1/129',
+      '::1/',
+      '10.0.0.0/8/16',
+      'not-an-ip',
+    ]) {
+      expect(isValidCidrOrIp(invalidCidr), `invalid ${invalidCidr}`).toBe(false);
+    }
   });
 
   it('REQ-021 verifies ES256 and RS256 PEM JWTs and rejects alg:none, HS256, weak keys, and bad claims', () => {
@@ -291,6 +324,43 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
     expect(verifyPemJwt(expPastBoundary, cfg)).toBeNull();
     expect(verifyPemJwt(nbfAtBoundary, cfg)?.principalId).toBe('alice@example.com');
     expect(verifyPemJwt(nbfPastBoundary, cfg)).toBeNull();
+
+    // Direct publicKeyObject must also enforce key-strength validation (PA-R2-10)
+    expect(
+      verifyPemJwt(validEs, {
+        publicKeyObject: ec.publicKey,
+        expectedAlg: 'ES256',
+        issuer: 'https://idp.example.com',
+        audience: 'mcp-npm',
+        nowSeconds: () => now,
+      })?.principalId
+    ).toBe('alice@example.com');
+    const weakRsJwt = signJwt({ alg: 'RS256' }, basePayload, weakRsa.privateKey, 'RS256');
+    expect(() =>
+      verifyPemJwt(weakRsJwt, {
+        publicKeyObject: weakRsa.publicKey,
+        expectedAlg: 'RS256',
+        issuer: 'https://idp.example.com',
+        audience: 'mcp-npm',
+        nowSeconds: () => now,
+      })
+    ).toThrow(NpmSecurityError);
+    expect(() =>
+      prepareHttpAuthConfig({
+        preloadedJwtPublicKeyObj: weakRsa.publicKey,
+        jwtAlg: 'RS256',
+        jwtIssuer: 'https://idp.example.com',
+        jwtAudience: 'mcp-npm',
+      })
+    ).toThrow(NpmSecurityError);
+    expect(
+      prepareHttpAuthConfig({
+        preloadedJwtPublicKeyObj: ec.publicKey,
+        jwtAlg: 'ES256',
+        jwtIssuer: 'https://idp.example.com',
+        jwtAudience: 'mcp-npm',
+      }).preloadedJwtPublicKeyObj
+    ).toBe(ec.publicKey);
   });
 
   it('REQ-021, REQ-033 & REQ-034 enforces fail-closed prepareHttpAuthConfig, static Bearer default viewer/sre-ro, 0600 RBAC YAML & JWT', () => {
@@ -374,10 +444,29 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
       authenticateHttpRequest(`Bearer ${'m'.repeat(40)}`, { scopedTokensFile: rbacPath })
     ).toBeNull();
 
-    // Corrupt RBAC YAML fails closed at prepareHttpAuthConfig startup
+    // Corrupt RBAC YAML & malformed YAML syntax & blank/control principal_id fail closed at startup
     const badRbacPath = path.join(dir, 'bad-rbac.yaml');
     fs.writeFileSync(badRbacPath, 'tokens: []\n', { mode: 0o600 });
     expect(() => prepareHttpAuthConfig({ scopedTokensFile: badRbacPath })).toThrow(NpmConfigError);
+
+    try {
+      parseScopedTokensYaml('tokens: [unclosed Bearer leakme987654321\n');
+      expect.unreachable('expected NpmConfigError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(NpmConfigError);
+      expect((err as NpmConfigError).message).toContain('[REDACTED]');
+      expect((err as NpmConfigError).message).not.toContain('leakme987654321');
+    }
+    expect(() =>
+      parseScopedTokensYaml(
+        'tokens:\n  - principal_id: "   "\n    token_env: VALID_ENV\n    role: viewer\n'
+      )
+    ).toThrow(NpmConfigError);
+    expect(() =>
+      parseScopedTokensYaml(
+        'tokens:\n  - principal_id: "ops\\nuser"\n    token_env: VALID_ENV\n    role: viewer\n'
+      )
+    ).toThrow(NpmConfigError);
 
     // JWT RBAC via 0600 PEM file + weak key rejected eagerly at startup
     const ec = TEST_EC;
@@ -774,5 +863,95 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
     expect(formatRedactedErrorLog(new Error('Bearer secret123456789'))).toContain('[REDACTED]');
     expect(formatRedactedErrorLog('raw error')).toBe('raw error');
     expect(formatRedactedErrorLog('z'.repeat(450))).toHaveLength(300);
+  });
+
+  it('PA-R2-08 & PA-R2-15 validates MCP_HTTP_ALLOWED_CIDRS and closes owned clients on startup/close failures', async () => {
+    const validCfg = loadHttpServerConfigFromEnv({
+      MCP_HTTP_ALLOWED_CIDRS: '127.0.0.1, 10.0.0.0/8, ::1/128',
+    });
+    expect(validCfg.allowedClientCidrs).toEqual(['127.0.0.1', '10.0.0.0/8', '::1/128']);
+    for (const badCidrs of ['10.0.0.1/', '10.0.0.0/33', '::ffff:10.0.0.0/16', 'not-an-ip']) {
+      expect(
+        () => loadHttpServerConfigFromEnv({ MCP_HTTP_ALLOWED_CIDRS: badCidrs }),
+        badCidrs
+      ).toThrow(NpmConfigError);
+    }
+
+    const runtime = loadRuntimeConfig({
+      NPM_URL: 'http://127.0.0.1:81',
+      NPM_EMAIL: 'agent@example.com',
+      NPM_PASSWORD: 'pw',
+    });
+    const strongToken = 't'.repeat(40);
+    const dir = makeTempDir();
+    const realParent = path.join(dir, 'real');
+    fs.mkdirSync(realParent);
+    const symParent = path.join(dir, 'sym');
+    fs.symlinkSync(realParent, symParent);
+
+    const closeSpy = vi.spyOn(NpmClient.prototype, 'close');
+    try {
+      // 1. startStdio closes owned clients when transport.start() fails
+      await expect(
+        startMcpRuntime({
+          mode: 'stdio',
+          runtime,
+          stdioTransport: {
+            start: async () => {
+              throw new Error('stdio connect failed');
+            },
+            send: async () => undefined,
+            close: async () => undefined,
+          },
+        })
+      ).rejects.toThrow(/stdio connect failed/);
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+
+      // 2. startHttp closes owned clients when post-client startup step fails (symlink audit path)
+      await expect(
+        startMcpRuntime({
+          mode: 'http',
+          runtime,
+          env: {
+            MCP_HTTP_TOKEN: strongToken,
+            MCP_HTTP_AUDIT_LOG_PATH: path.join(symParent, 'audit.ndjson'),
+          },
+        })
+      ).rejects.toThrow(NpmSecurityError);
+      expect(closeSpy).toHaveBeenCalledTimes(2);
+
+      // 3. startHttp does NOT close caller-provided clients on startup failure
+      const externalClient = new NpmClient(runtime.instances.get('default')!);
+      await expect(
+        startMcpRuntime({
+          mode: 'http',
+          runtime,
+          env: {
+            MCP_HTTP_TOKEN: strongToken,
+            MCP_HTTP_AUDIT_LOG_PATH: path.join(symParent, 'audit.ndjson'),
+          },
+          serverDeps: { clients: new Map([['default', externalClient]]) },
+        })
+      ).rejects.toThrow(NpmSecurityError);
+      expect(closeSpy).toHaveBeenCalledTimes(2);
+
+      // 4. createHttpCloseHandler always runs auditSink.flush() and client.close() even when httpServer.close rejects
+      const running = await startMcpRuntime({
+        mode: 'http',
+        runtime,
+        hostOverride: '127.0.0.1',
+        portOverride: 0,
+        env: {
+          MCP_HTTP_TOKEN: strongToken,
+          MCP_HTTP_AUDIT_LOG_PATH: path.join(realParent, 'audit.ndjson'),
+        },
+      });
+      await running.close();
+      expect(closeSpy).toHaveBeenCalledTimes(3);
+      await expect(running.close()).rejects.toThrow();
+      expect(closeSpy).toHaveBeenCalledTimes(4);
+    } finally {
+      closeSpy.mockRestore();
+    }
   });
 });

@@ -64,6 +64,12 @@ function decodeRepeatedly(raw: string): string {
     }
     current = next;
   }
+  if (decodeOnce(current) !== current) {
+    throw new NpmSecurityError(
+      'Excessively nested percent-encoding in external URL.',
+      'SSRF_BLOCKED'
+    );
+  }
   return current;
 }
 
@@ -148,6 +154,7 @@ export function assertAllowedDocsUrl(docPathOrUrl: string): URL {
 
 export function assertAllowedSitemapUrl(rawUrl: string = NPM_SITEMAP_URL): URL {
   assertCleanInput(rawUrl);
+  assertNoTraversal(extractRawPath(rawUrl));
   const parsed = parseUrlOrThrow(rawUrl, 'sitemap URL');
   assertSafeHttpsHost(parsed, 'nginxproxymanager.com');
   if (parsed.pathname !== '/sitemap.xml' || parsed.search !== '' || parsed.hash !== '') {
@@ -161,6 +168,7 @@ export function assertAllowedSitemapUrl(rawUrl: string = NPM_SITEMAP_URL): URL {
 
 export function assertAllowedNvdUrl(rawUrl: string): URL {
   assertCleanInput(rawUrl);
+  assertNoTraversal(extractRawPath(rawUrl));
   const parsed = parseUrlOrThrow(rawUrl, 'NIST NVD URL');
   assertSafeHttpsHost(parsed, 'services.nvd.nist.gov');
   assertNoTraversal(parsed.pathname);
@@ -282,6 +290,14 @@ async function readBoundedBody(response: Response, maxBytes: number): Promise<st
   return Buffer.concat(chunks).toString('utf8');
 }
 
+function resolveRedirectTarget(location: string, currentUrl: URL): string {
+  try {
+    return new URL(location, currentUrl).toString();
+  } catch {
+    throw new NpmSecurityError('Invalid external redirect Location header.', 'SSRF_BLOCKED');
+  }
+}
+
 function resolveNextRedirect(
   currentUrl: URL,
   response: Response,
@@ -291,7 +307,7 @@ function resolveNextRedirect(
   if (!location || !validator) {
     throw new NpmSecurityError('Unexpected or disallowed external redirect.', 'SSRF_BLOCKED');
   }
-  return validator(new URL(location, currentUrl).toString());
+  return validator(resolveRedirectTarget(location, currentUrl));
 }
 
 interface FetchLoopContext {

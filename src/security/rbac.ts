@@ -8,11 +8,14 @@ import type { ToolsetProfile } from '../config/inventory.js';
 import { NpmConfigError, NpmSecurityError } from './errors.js';
 import { readSecureTextFile } from './fileGuard.js';
 import {
+  assertStrongJwtPublicKey,
   createJwtPublicKeyObject,
   verifyPemJwt,
   type JwtSupportedAlg,
   type VerifiedJwtClaims,
 } from './jwtVerifier.js';
+import { redactErrorMessage } from './redactor.js';
+import { hasControlCharacters } from './validators.js';
 
 export const NPM_TOOLSET_PROFILES = ['sre-ro', 'proxy-ops', 'tls-ops', 'full'] as const;
 export const OPERATOR_ROLES = ['viewer', 'secops', 'operator', 'admin'] as const;
@@ -33,7 +36,13 @@ export interface ScopedPrincipal {
 
 const ScopedTokenEntrySchema = z
   .object({
-    principal_id: z.string().min(1).max(128),
+    principal_id: z
+      .string()
+      .min(1)
+      .max(128)
+      .refine((val) => val.trim().length > 0 && !hasControlCharacters(val), {
+        message: 'principal_id must not be blank or contain control characters',
+      }),
     token_env: z.string().regex(/^[A-Z_][A-Z0-9_]*$/),
     role: z.enum(OPERATOR_ROLES),
     scopes: z.array(z.enum(NPM_MCP_SCOPES)).min(1).optional(),
@@ -130,7 +139,14 @@ function hasAnyAuthMode(config: HttpAuthConfig | undefined): config is HttpAuthC
 }
 
 export function parseScopedTokensYaml(raw: string): readonly ScopedTokenEntry[] {
-  const parsed = ScopedTokensFileSchema.safeParse(parseYaml(raw));
+  let rawParsed: unknown;
+  try {
+    rawParsed = parseYaml(raw);
+  } catch (err) {
+    const detail = redactErrorMessage(String(err));
+    throw new NpmConfigError(`Invalid scoped RBAC tokens YAML syntax: ${detail}`);
+  }
+  const parsed = ScopedTokensFileSchema.safeParse(rawParsed);
   if (!parsed.success) {
     throw new NpmConfigError('Invalid scoped RBAC tokens YAML file.');
   }
@@ -178,11 +194,12 @@ function preloadJwtKey(config: HttpAuthConfig): crypto.KeyObject | undefined {
   if (!hasJwtConfig(config)) {
     return undefined;
   }
+  const alg = config.jwtAlg ?? 'ES256';
   if (config.preloadedJwtPublicKeyObj) {
-    return config.preloadedJwtPublicKeyObj;
+    return assertStrongJwtPublicKey(config.preloadedJwtPublicKeyObj, alg);
   }
   const pem = config.preloadedJwtPublicKeyPem ?? readSecureTextFile(config.jwtPubkeyFile!);
-  return createJwtPublicKeyObject(pem, config.jwtAlg ?? 'ES256');
+  return createJwtPublicKeyObject(pem, alg);
 }
 
 export function prepareHttpAuthConfig(config: HttpAuthConfig | undefined): HttpAuthConfig {

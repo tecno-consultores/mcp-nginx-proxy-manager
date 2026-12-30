@@ -22,7 +22,7 @@ jobs:
   qa-11x-enterprise:
     name: Rule Zero Non-Root Docker QA Gate
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -33,14 +33,19 @@ jobs:
       - name: Install dependencies in ephemeral Docker
         run: ./scripts/qa.sh install
 
-      - name: Run QA-11X PR gate (lint, format, unit, bats, pack)
+      - name: Run QA-11X PR gate (lint, unit, chaos, bats, pack)
         run: ./scripts/qa.sh all
+
+      - name: Run Stryker mutation testing gate (MSI >= 80%)
+        run: ./scripts/qa.sh mutation
 
       - name: Build and smoke-test production Dockerfile
         run: ./scripts/qa.sh docker-smoke
 
-      - name: Verify release manifest parity and dry-run publish
-        run: ./scripts/publicar-mcp.sh --dry-run
+      - name: Verify release manifest parity and MCP Registry schema
+        run: ./scripts/publicar-mcp.sh --dry-run --registry --registry-only
 
-      - name: Dependency audit, secret scan & Trivy IaC/CVE audit
-        run: ./scripts/qa.sh security
+      - name: Dependency audit & Trivy IaC/CVE audit
+        run: |
+          ./scripts/qa.sh audit
+          ./scripts/auditar-infra.sh

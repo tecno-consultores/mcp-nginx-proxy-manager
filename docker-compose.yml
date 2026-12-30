@@ -24,9 +24,9 @@ services:
     environment:
       NODE_ENV: production
       HOME: /tmp
-      NPM_URL: '${NPM_URL:?Set NPM_URL (e.g. http://npm:81 or https://npm.example.com)}'
-      NPM_EMAIL: '${NPM_EMAIL:?Set NPM_EMAIL}'
-      NPM_PASSWORD: '${NPM_PASSWORD:?Set NPM_PASSWORD}'
+      NPM_URL: '${NPM_URL:-}'
+      NPM_EMAIL: '${NPM_EMAIL:-}'
+      NPM_PASSWORD: '${NPM_PASSWORD:-}'
       NPM_ALLOW_WRITES: 'false'
       NPM_ALLOW_ADVANCED_CONFIG: 'false'
       NPM_ALLOW_ACCOUNT_MUTATION: 'false'
@@ -52,7 +52,7 @@ services:
           'CMD',
           'node',
           '-e',
-          "fetch('http://127.0.0.1:3000/healthz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+          "const port=process.env.MCP_HTTP_PORT||'3000';fetch('http://127.0.0.1:'+port+'/healthz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 5s

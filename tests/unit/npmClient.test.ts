@@ -42,6 +42,36 @@ function baseInstance(overrides: Partial<NpmInstanceConfig> = {}): NpmInstanceCo
   };
 }
 
+function makeCancelSpyResponse(
+  status: number,
+  opts: { readonly rejectCancel?: boolean } = {}
+): { readonly response: Response; readonly getCancelCount: () => number } {
+  let cancelCount = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(Buffer.from('error-body', 'utf8'));
+      controller.close();
+    },
+    cancel() {
+      cancelCount += 1;
+      if (opts.rejectCancel) {
+        return Promise.reject(new Error('cancel failed'));
+      }
+      return undefined;
+    },
+  });
+  return { response: new Response(stream, { status }), getCancelCount: () => cancelCount };
+}
+
+function makeFailingBodyResponse(status = 200): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.error(new Error('socket hang up mid-body'));
+    },
+  });
+  return new Response(stream, { status });
+}
+
 describe('REQ-005..REQ-007, REQ-030 & REQ-036: Adaptive NpmClient, Binary ZIP, Circuit Breaker, TOTP & Compat', () => {
   it('REQ-005 & REQ-036 coalesces logins, retries 401 on JSON & binary ZIP download, and hides JWT in toString/inspect', async () => {
     const fake = new FakeNpmServer({ expireTokenOnce: true });
@@ -328,6 +358,128 @@ describe('REQ-005..REQ-007, REQ-030 & REQ-036: Adaptive NpmClient, Binary ZIP, C
       },
     });
     await expect(timeoutClient.post('/x', { a: 1 })).rejects.toThrow(NpmTransportError);
+  });
+
+  it('PA-R2-03 & PA-R2-12 cancels 401/error bodies, trips circuit breaker on mid-body failure, and preserves refreshed JWT across concurrent 401s', async () => {
+    // 1. Concurrent 401s must NOT wipe a freshly refreshed JWT, and 401 bodies are cancelled cleanly
+    let concurrentLogins = 0;
+    let releaseReq2: (() => void) | undefined;
+    const req2Gate = new Promise<void>((resolve) => {
+      releaseReq2 = resolve;
+    });
+    const spy401A = makeCancelSpyResponse(401, { rejectCancel: true });
+    const spy401B = makeCancelSpyResponse(401);
+    const raceClient = new NpmClient(baseInstance(), {
+      fetchFn: async (input, init) => {
+        const u = input instanceof URL ? input.toString() : '';
+        const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+        if (u.endsWith('/api/tokens')) {
+          concurrentLogins += 1;
+          return new Response(JSON.stringify({ token: `tok-${concurrentLogins}` }), {
+            status: 200,
+          });
+        }
+        if (u.endsWith('/api/r1')) {
+          if (auth === 'Bearer tok-1') {
+            return spy401A.response;
+          }
+          releaseReq2?.();
+          return new Response(JSON.stringify({ ok: 'r1' }), { status: 200 });
+        }
+        if (u.endsWith('/api/r2')) {
+          if (auth === 'Bearer tok-1') {
+            await req2Gate;
+            return spy401B.response;
+          }
+          return new Response(JSON.stringify({ ok: 'r2' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: 'r3' }), { status: 200 });
+      },
+    });
+
+    const [r1, r2] = await Promise.all([
+      raceClient.get<Record<string, unknown>>('/r1'),
+      raceClient.get<Record<string, unknown>>('/r2'),
+    ]);
+    expect(r1).toEqual({ ok: 'r1' });
+    expect(r2).toEqual({ ok: 'r2' });
+    expect(concurrentLogins).toBe(2);
+    expect(spy401A.getCancelCount()).toBe(1);
+    expect(spy401B.getCancelCount()).toBe(1);
+
+    // Explicit no-arg invalidateToken() still forces re-login
+    raceClient.invalidateToken();
+    expect(await raceClient.get<Record<string, unknown>>('/r3')).toEqual({ ok: 'r3' });
+    expect(concurrentLogins).toBe(3);
+
+    // 2. getBinary cancels 401 retry & error bodies; postTokenStep cancels auth & 5xx bodies
+    const bin401Spy = makeCancelSpyResponse(401);
+    const bin404Spy = makeCancelSpyResponse(404);
+    let binStep = 0;
+    const binCancelClient = new NpmClient(baseInstance(), {
+      fetchFn: async (input) => {
+        const u = input instanceof URL ? input.toString() : '';
+        if (u.endsWith('/api/tokens')) {
+          return new Response(JSON.stringify({ token: `bin-tok-${binStep}` }), { status: 200 });
+        }
+        binStep += 1;
+        return binStep === 1 ? bin401Spy.response : bin404Spy.response;
+      },
+    });
+    await expect(binCancelClient.getBinary('/nginx/certificates/1/download')).rejects.toThrow(
+      NpmApiError
+    );
+    expect(bin401Spy.getCancelCount()).toBe(1);
+    expect(bin404Spy.getCancelCount()).toBe(1);
+
+    const tok401Spy = makeCancelSpyResponse(401);
+    const tok401Client = new NpmClient(baseInstance(), {
+      fetchFn: async () => tok401Spy.response,
+    });
+    await expect(tok401Client.get('/x')).rejects.toThrow(NpmAuthError);
+    expect(tok401Spy.getCancelCount()).toBe(1);
+
+    const tok502Spy = makeCancelSpyResponse(502);
+    const tok502Breaker = new InstanceCircuitBreaker({ failureThreshold: 2 });
+    const tok502Client = new NpmClient(baseInstance(), {
+      circuitBreaker: tok502Breaker,
+      fetchFn: async () => tok502Spy.response,
+    });
+    await expect(tok502Client.get('/x')).rejects.toThrow(NpmAuthError);
+    expect(tok502Spy.getCancelCount()).toBe(1);
+    expect(tok502Breaker.getConsecutiveFailures()).toBe(1);
+
+    // 3. Mid-body stream rejection in request, getBinary, and postTokenStep throws NpmTransportError & trips circuit breaker
+    const midBodyBreaker = new InstanceCircuitBreaker({ failureThreshold: 3 });
+    let midMode: 'json' | 'binary' | 'token' = 'json';
+    const midBodyClient = new NpmClient(baseInstance(), {
+      circuitBreaker: midBodyBreaker,
+      fetchFn: async (input) => {
+        const u = input instanceof URL ? input.toString() : '';
+        if (u.endsWith('/api/tokens')) {
+          return midMode === 'token'
+            ? makeFailingBodyResponse(200)
+            : new Response(JSON.stringify({ token: 'tok-mid' }), { status: 200 });
+        }
+        return makeFailingBodyResponse(200);
+      },
+    });
+
+    await expect(midBodyClient.get('/nginx/proxy-hosts')).rejects.toThrow(NpmTransportError);
+    expect(midBodyBreaker.getConsecutiveFailures()).toBe(1);
+    expect(midBodyBreaker.getState()).toBe('CLOSED');
+
+    midMode = 'binary';
+    await expect(midBodyClient.getBinary('/nginx/certificates/1/download')).rejects.toThrow(
+      NpmTransportError
+    );
+    expect(midBodyBreaker.getConsecutiveFailures()).toBe(2);
+
+    midMode = 'token';
+    midBodyClient.invalidateToken();
+    await expect(midBodyClient.get('/nginx/proxy-hosts')).rejects.toThrow(NpmTransportError);
+    expect(midBodyBreaker.getConsecutiveFailures()).toBe(3);
+    expect(midBodyBreaker.getState()).toBe('OPEN');
   });
 
   it('REQ-006 transitions per-instance circuit breaker CLOSED -> OPEN -> HALF_OPEN -> CLOSED', async () => {

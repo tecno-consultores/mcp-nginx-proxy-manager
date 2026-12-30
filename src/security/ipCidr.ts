@@ -328,6 +328,17 @@ function matchSameFamilyCidr(
   return matchIpv6Cidr(ip.value, (netVal as ParsedIpv6).value, prefix);
 }
 
+export function isValidCidrOrIp(raw: string): boolean {
+  const parsed = parseCidrParts(raw);
+  if (parsed === null) {
+    return false;
+  }
+  if (parsed.net.family === 4) {
+    return resolveIpv4Prefix(parsed.prefix, parsed.net.wasIpv4Mapped) !== null;
+  }
+  return parsePrefix(parsed.prefix, 128) !== null;
+}
+
 export function isIpInCidr(rawIp: string, rawCidr: string): boolean {
   const parsed = parseCidrParts(rawCidr);
   const ip = parseCanonicalIp(rawIp);

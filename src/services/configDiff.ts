@@ -129,19 +129,35 @@ function loadEd25519PublicKey(keyPath: string): crypto.KeyObject {
   return key;
 }
 
-function verifyOptionalEd25519(baselineText: string, options: ConfigDiffOptions): boolean {
-  if (!options.ed25519PublicKeyPath) {
-    return false;
+function resolveEd25519Paths(
+  options: ConfigDiffOptions
+): { readonly keyPath: string; readonly sigPath: string } | null {
+  const { ed25519PublicKeyPath: keyPath, signatureFilePath: sigPath } = options;
+  if (!keyPath) {
+    if (sigPath !== undefined) {
+      throw new NpmSecurityError(
+        'signatureFilePath requires a configured Ed25519 public key.',
+        'PUBKEY_MISSING'
+      );
+    }
+    return null;
   }
-  const sigPath = options.signatureFilePath;
   if (!sigPath) {
     throw new NpmSecurityError(
       'signatureFilePath is required when ed25519PublicKeyPath is provided.',
       'SIGNATURE_MISSING'
     );
   }
-  const key = loadEd25519PublicKey(options.ed25519PublicKeyPath);
-  const sigB64 = readSecureTextFile(sigPath).trim();
+  return { keyPath, sigPath };
+}
+
+function verifyOptionalEd25519(baselineText: string, options: ConfigDiffOptions): boolean {
+  const paths = resolveEd25519Paths(options);
+  if (paths === null) {
+    return false;
+  }
+  const key = loadEd25519PublicKey(paths.keyPath);
+  const sigB64 = readSecureTextFile(paths.sigPath).trim();
   const valid = crypto.verify(
     null,
     Buffer.from(baselineText, 'utf8'),

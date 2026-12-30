@@ -139,6 +139,34 @@ describe('REQ-013 & REQ-038: Official nginxproxymanager.com & OpenAPI Docs Groun
 
     const apiTopic = await getNpmDocTopic({ doc_path_or_url: 'api:/logs/tail', offline: true });
     expect(String(apiTopic.content)).toContain('/logs/tail');
+    expect(apiTopic.truncated).toBe(false);
+
+    // R2-PB-11: api: topic respects max_characters clamped to 256..32000 and marks truncated accurately
+    const apiTrunc = await getNpmDocTopic({
+      doc_path_or_url: 'api:/nginx/',
+      max_characters: 256,
+      offline: true,
+    });
+    expect(apiTrunc.truncated).toBe(true);
+    expect(apiTrunc.character_count).toBe(256);
+    expect(String(apiTrunc.content)).toHaveLength(256);
+
+    const apiClamped = await getNpmDocTopic({
+      doc_path_or_url: 'api:/nginx/',
+      max_characters: 32,
+      offline: true,
+    });
+    expect(apiClamped.truncated).toBe(true);
+    expect(apiClamped.character_count).toBe(256);
+
+    // Whitespace-only query returns 0 results (no startsWith('') false matches)
+    const blankSearch = await searchNpmDocs(cache, {
+      query: '   \t  ',
+      kind: 'guide',
+      offline: true,
+    });
+    expect(blankSearch.total_returned).toBe(0);
+    expect(blankSearch.results).toEqual([]);
   });
 
   it('REQ-013 & REQ-036 strips leading HTML comments, extracts clean VitePress text, and throws NpmTransportError on HTTP 404', async () => {
@@ -161,6 +189,10 @@ describe('REQ-013 & REQ-038: Official nginxproxymanager.com & OpenAPI Docs Groun
     expect(headerText).toContain('Keep Link');
     expect(headerText).toContain('Body text');
     expect(headerText).not.toContain('Skip');
+
+    // Entity decoding order: &amp;lt; must decode once to &lt;, never double-unescape to <
+    const doubleEntityHtml = '<main><p>&amp;lt;script&amp;gt; &amp; &lt;code&gt;</p></main>';
+    expect(extractReadableDocText(doubleEntityHtml)).toBe('&lt;script&gt; & <code>');
 
     const fetched = await getNpmDocTopic(
       { doc_path_or_url: '/advanced-config/', max_characters: 256 },

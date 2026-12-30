@@ -36,6 +36,17 @@ export function buildDualToolResult(envelope: ToolOutputEnvelope): McpDualToolRe
   };
 }
 
+function fallbackErrorLabel(error: unknown): string {
+  const name = error instanceof Error ? error.name.trim() : '';
+  return name.length > 0 ? name : 'Unexpected error';
+}
+
+function formatSafeExceptionMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const redacted = redactErrorMessage(raw);
+  return redacted.trim().length > 0 ? redacted : fallbackErrorLabel(error);
+}
+
 export function buildExceptionToolResult(tool: string, error: unknown): McpDualToolResult {
   if (error instanceof GuardrailRefusalError) {
     return buildDualToolResult({
@@ -47,8 +58,7 @@ export function buildExceptionToolResult(tool: string, error: unknown): McpDualT
       warnings: [],
     });
   }
-  const msg =
-    error instanceof Error ? redactErrorMessage(error.message) : redactErrorMessage(String(error));
+  const msg = formatSafeExceptionMessage(error);
   return buildDualToolResult({
     ok: false,
     tool,

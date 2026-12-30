@@ -26,6 +26,18 @@ const DISABLE_SUPPORTED_RESOURCES = new Set([
   'streams',
 ]);
 
+const READ_ONLY_MUTATION_FIELDS = [
+  'created_on',
+  'modified_on',
+  'id',
+  'owner_user_id',
+  'is_deleted',
+  'item_count',
+  'client_count',
+] as const;
+
+const READ_ONLY_CREATE_FIELDS = [...READ_ONLY_MUTATION_FIELDS, 'enabled'] as const;
+
 export class FakeNpmServer {
   loginCalls = 0;
   twoFactorCalls = 0;
@@ -345,7 +357,11 @@ export class FakeNpmServer {
     const p = url.pathname;
     if (p === '/api/' && method === 'GET') {
       return this.jsonResponse(
-        { status: 'OK', version: this.options.version ?? { major: 2, minor: 17, revision: 1 } },
+        {
+          status: 'OK',
+          setup: true,
+          version: this.options.version ?? { major: 2, minor: 17, revision: 1 },
+        },
         200
       );
     }
@@ -419,9 +435,16 @@ export class FakeNpmServer {
     const certAction = /^\/api\/nginx\/certificates\/(\d+)\/(renew|download)$/.exec(p);
     if (certAction) {
       const id = Number(certAction[1]);
+      const action = certAction[2];
+      if (
+        (action === 'download' && method !== 'GET') ||
+        (action === 'renew' && method !== 'POST')
+      ) {
+        return this.jsonResponse({ error: { message: 'Method not allowed' } }, 405);
+      }
       const cert = this.certificates.get(id);
       if (!cert) return this.jsonResponse({ error: { message: 'Not found' } }, 404);
-      if (certAction[2] === 'download') {
+      if (action === 'download') {
         return new Response(FAKE_CERT_ZIP_BYTES, {
           status: 200,
           headers: {
@@ -437,6 +460,9 @@ export class FakeNpmServer {
     }
     const setMatch = /^\/api\/settings\/([a-z0-9-]+)$/.exec(p);
     if (setMatch) {
+      if (method !== 'GET' && method !== 'PUT') {
+        return this.jsonResponse({ error: { message: 'Method not allowed' } }, 405);
+      }
       const key = setMatch[1]!;
       if (method === 'PUT') {
         const body = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as Record<
@@ -454,6 +480,9 @@ export class FakeNpmServer {
     }
     const userMatch = /^\/api\/users\/(\d+)$/.exec(p);
     if (userMatch) {
+      if (method !== 'GET' && method !== 'PUT') {
+        return this.jsonResponse({ error: { message: 'Method not allowed' } }, 405);
+      }
       const id = Number(userMatch[1]);
       const u = this.users.get(id);
       if (!u) return this.jsonResponse({ error: { message: 'Not found' } }, 404);
@@ -492,7 +521,7 @@ export class FakeNpmServer {
             string,
             unknown
           >;
-          if ('created_on' in body || 'id' in body || 'owner_user_id' in body) {
+          if (READ_ONLY_CREATE_FIELDS.some((field) => field in body)) {
             return this.jsonResponse(
               { error: { message: 'additionalProperties not allowed on POST' } },
               400
@@ -541,18 +570,17 @@ export class FakeNpmServer {
             string,
             unknown
           >;
-          if ('created_on' in body || 'id' in body || 'owner_user_id' in body) {
+          if (READ_ONLY_MUTATION_FIELDS.some((field) => field in body)) {
             return this.jsonResponse(
               { error: { message: 'additionalProperties not allowed' } },
               400
             );
           }
           const preserved: Record<string, unknown> = { id };
-          if ('created_on' in existing) {
-            preserved.created_on = existing.created_on;
-          }
-          if ('owner_user_id' in existing) {
-            preserved.owner_user_id = existing.owner_user_id;
+          for (const field of ['created_on', 'modified_on', 'owner_user_id', 'is_deleted']) {
+            if (field in existing) {
+              preserved[field] = existing[field];
+            }
           }
           const updated: Record<string, unknown> = {
             ...this.buildPutDefaults(resName, existing),

@@ -93,15 +93,35 @@ describe('REQ-003, REQ-035 & REQ-037: Strict Input Validators & Typed Error Taxo
 
   it('REQ-003, REQ-035 & REQ-037 validates IDs, strict user_id, ports, schemes, redirect codes, setting_ids and emails', () => {
     expect(validatePositiveId(1)).toBe(1);
+    expect(validatePositiveId(Number.MAX_SAFE_INTEGER)).toBe(Number.MAX_SAFE_INTEGER);
     expect(() => validatePositiveId(0, 'host_id')).toThrow(/host_id must be a positive integer/);
     expect(() => validatePositiveId(1.5)).toThrow(/id must be a positive integer/);
+    expect(() => validatePositiveId(Number.MAX_SAFE_INTEGER + 1)).toThrow(
+      /id must be a positive integer/
+    );
+    expect(() => validatePositiveId(1e24, 'user_id')).toThrow(/user_id must be a positive integer/);
+    expect(() => validatePositiveId(Number.POSITIVE_INFINITY)).toThrow(
+      /id must be a positive integer/
+    );
 
     expect(validateStrictUserId(42)).toBe('42');
     expect(validateStrictUserId('42')).toBe('42');
     expect(validateStrictUserId('me')).toBe('me');
     expect(validateStrictUserId(' ME ')).toBe('me');
     expect(() => validateStrictUserId('1\n')).toThrow(/control characters/);
-    for (const bad of [0, -1, 1.5, '0', '../tokens', '1/2fa', 'admin', '']) {
+    for (const bad of [
+      0,
+      -1,
+      1.5,
+      Number.MAX_SAFE_INTEGER + 1,
+      '0',
+      '999999999999999999999999',
+      '9007199254740992',
+      '../tokens',
+      '1/2fa',
+      'admin',
+      '',
+    ]) {
       expect(() => validateStrictUserId(bad)).toThrow(NpmValidationError);
     }
 
@@ -144,7 +164,8 @@ describe('REQ-003, REQ-035 & REQ-037: Strict Input Validators & Typed Error Taxo
   it('REQ-003 & REQ-037 validates hostnames, wildcards, IPs, domain lists, paths and CIDRs at exact boundaries', () => {
     expect(validateHostname('app.example.com.')).toBe('app.example.com.');
     expect(validateHostname('*.example.com', true)).toBe('*.example.com');
-    expect(validateHostname('123')).toBe('123');
+    expect(validateHostname('123.example.com')).toBe('123.example.com');
+    expect(validateHostname('0x7f.example.com')).toBe('0x7f.example.com');
     expect(validateHostname(`${'a'.repeat(63)}.example.com`)).toBe(`${'a'.repeat(63)}.example.com`);
     const max253 = `${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(61)}`;
     expect(max253.length).toBe(253);
@@ -161,6 +182,32 @@ describe('REQ-003, REQ-035 & REQ-037: Strict Input Validators & Typed Error Taxo
     expect(() => validateHostname('a.*.example.com', true)).toThrow(/wildcards/);
     expect(() => validateHostname('*.example.com', false)).toThrow(/wildcards/);
     expect(() => validateHostname('1.2.3.4')).toThrow(/invalid DNS label/);
+    for (const inetAtonHost of [
+      '123',
+      '2130706433',
+      '0x7f000001',
+      '0X7F000001',
+      '017700000001',
+      '0x7f.0.0.1',
+      '127.0.0.0x1',
+      '0177.0.0.1',
+      '127.1',
+      '127.0.1',
+      '0x7f.1',
+    ]) {
+      expect(() => validateHostname(inetAtonHost), `hostname ${inetAtonHost}`).toThrow(
+        /invalid DNS label/
+      );
+      expect(() => validateHostOrIp(inetAtonHost), `hostOrIp ${inetAtonHost}`).toThrow(
+        NpmValidationError
+      );
+      expect(
+        () => validateForwardDomainName(`${inetAtonHost}:80/app`),
+        `forward ${inetAtonHost}`
+      ).toThrow(NpmValidationError);
+    }
+    expect(() => validateHostname('*.123', true)).toThrow(/invalid DNS label/);
+    expect(() => validateHostname('*.0x7f.0.0.1', true)).toThrow(/invalid DNS label/);
     expect(() => validateHostname('-bad.example.com')).toThrow(/invalid DNS label/);
     expect(() => validateHostname('bad-.example.com')).toThrow(/invalid DNS label/);
     expect(() => validateHostname('a..example.com')).toThrow(/invalid DNS label/);

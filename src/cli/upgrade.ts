@@ -57,11 +57,7 @@ interface ParsedUpgradeArgs {
 }
 
 function isOfflineEnv(env: Readonly<Record<string, string | undefined>>): boolean {
-  try {
-    return parseBoolEnv(env.NPM_OFFLINE, false);
-  } catch {
-    return false;
-  }
+  return parseBoolEnv(env.NPM_OFFLINE, false);
 }
 
 function applyUpgradeBoolFlag(flag: string, state: ParsedUpgradeArgs): boolean {
@@ -390,13 +386,19 @@ function tryParseUpgradeArgs(
   }
 }
 
+function resolveCustomCacheEnv(
+  env: Readonly<Record<string, string | undefined>>
+): string | undefined {
+  return env.npm_config_cache?.trim() || env.NPM_CONFIG_CACHE?.trim();
+}
+
 async function executeUpgradeCommand(
   parsed: ParsedUpgradeArgs,
   io: UpgradeCommandIo,
   deps: UpgradeCommandDeps
 ): Promise<number> {
   const homeDir = deps.homeDir ?? os.homedir();
-  const customCache = io.env.npm_config_cache ?? io.env.NPM_CONFIG_CACHE;
+  const customCache = resolveCustomCacheEnv(io.env);
   const npxRoot = resolveNpxRoot(homeDir, customCache);
   const targeted = findStaleNpxCacheTargets(homeDir, customCache);
   const removed = pruneTargets(targeted, npxRoot, parsed.dryRun);

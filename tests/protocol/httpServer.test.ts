@@ -4,6 +4,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -109,6 +110,17 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
     expect(normalizeHostHeader('LOCALHOST:3000')).toBe('localhost');
     expect(normalizeHostHeader('[::1]:3000')).toBe('[::1]');
     expect(normalizeHostHeader('[::1')).toBe('');
+    expect(normalizeHostHeader('[::1]evil.com')).toBe('');
+    expect(normalizeHostHeader('[::1]:abc')).toBe('');
+    expect(normalizeHostHeader('[::1]:70000')).toBe('');
+    expect(normalizeHostHeader('[::1]:0')).toBe('');
+    expect(normalizeHostHeader('[notipv6]')).toBe('');
+    expect(normalizeHostHeader('localhost:abc:def')).toBe('');
+    expect(normalizeHostHeader('localhost:abc')).toBe('');
+    expect(normalizeHostHeader('localhost:70000')).toBe('');
+    expect(normalizeHostHeader(':3000')).toBe('');
+    expect(normalizeHostHeader('local host')).toBe('');
+    expect(normalizeHostHeader('localhost]')).toBe('');
     expect(normalizeRemoteIp(undefined)).toBe('');
     expect(normalizeRemoteIp('::ffff:127.0.0.1')).toBe('127.0.0.1');
     expect(normalizeRemoteIp('::1')).toBe('::1');
@@ -748,9 +760,16 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
         method: 'GET',
         path: '/.well-known/oauth-protected-resource',
       });
-      expect(meta2.body).toContain('https://idp.example.com');
+      const meta2Json = JSON.parse(meta2.body) as {
+        resource: string;
+        authorization_servers: string[];
+      };
+      expect(meta2Json.resource).toBe('https://mcp.example.com/mcp');
+      expect(meta2Json.authorization_servers).toEqual(['https://idp.example.com']);
       const unauth2 = await rawHttpRequest({ port: cmPort, method: 'GET', path: '/metrics' });
-      expect(unauth2.headers['www-authenticate']).toContain('https://mcp.example.com');
+      expect(unauth2.headers['www-authenticate']).toContain(
+        'https://mcp.example.com/.well-known/oauth-protected-resource'
+      );
     } finally {
       await new Promise<void>((resolve, reject) =>
         customMetaServer.close((err) => (err ? reject(err) : resolve()))
@@ -1222,5 +1241,320 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
     expect(sinkLogs.some((m) => m.includes('audit sink error'))).toBe(true);
     expect(sinkLogs.some((m) => m.includes('audit flush error'))).toBe(true);
     expect(sinkLogs.join('\n')).not.toContain('secret-token-abcdef1234567890');
+  });
+
+  it('R2-PB-04..06 enforces non-POST /mcp & malformed-body rate limits, batch audit aggregation, Host/resourceOrigin normalization, aborted body & planner nowMs', async () => {
+    const fake = new FakeNpmServer();
+    const runtime = loadRuntimeConfig({
+      NPM_URL: 'http://npm.protected.local:81',
+      NPM_EMAIL: 'agent@example.com',
+      NPM_PASSWORD: 'correct-secret',
+      NPM_OFFLINE: 'true',
+      NPM_ALLOW_WRITES: 'true',
+      NPM_APPROVAL_MODE: 'code-only',
+    });
+
+    // 1. Symmetric allowedHosts (bare IPv6 ::1 + port-suffixed host) & resourceOrigin /mcp/ normalization
+    const hostNormServer = createStreamableHttpServer({
+      runtime,
+      auth: { bearerToken: TOKEN, defaultRole: 'admin', defaultToolsetProfile: 'full' },
+      allowedHosts: ['::1', 'LOCALHOST:8080'],
+      resourceOrigin: 'https://mcp.example.com/mcp/',
+    });
+    await new Promise<void>((resolve) => hostNormServer.listen(0, LOOPBACK_V4, resolve));
+    const hnPort = (hostNormServer.address() as { port: number }).port;
+    try {
+      expect(
+        (
+          await rawHttpRequest({
+            port: hnPort,
+            method: 'GET',
+            path: '/healthz',
+            headers: { Host: '[::1]:3000' },
+          })
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await rawHttpRequest({
+            port: hnPort,
+            method: 'GET',
+            path: '/healthz',
+            headers: { Host: 'localhost:3000' },
+          })
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await rawHttpRequest({
+            port: hnPort,
+            method: 'GET',
+            path: '/healthz',
+            headers: { Host: '[::1]evil.com' },
+          })
+        ).status
+      ).toBe(403);
+      expect(
+        (
+          await rawHttpRequest({
+            port: hnPort,
+            method: 'GET',
+            path: '/healthz',
+            headers: { Host: 'localhost:abc:def' },
+          })
+        ).status
+      ).toBe(403);
+
+      const metaNorm = await rawHttpRequest({
+        port: hnPort,
+        method: 'GET',
+        path: '/.well-known/oauth-protected-resource',
+        headers: { Host: 'localhost:3000' },
+      });
+      expect((JSON.parse(metaNorm.body) as { resource: string }).resource).toBe(
+        'https://mcp.example.com/mcp'
+      );
+      const unauthNorm = await rawHttpRequest({
+        port: hnPort,
+        method: 'GET',
+        path: '/metrics',
+        headers: { Host: 'localhost:3000' },
+      });
+      expect(unauthNorm.headers['www-authenticate']).toContain(
+        'https://mcp.example.com/.well-known/oauth-protected-resource'
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        hostNormServer.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+
+    // 2. Non-POST /mcp 405 floods are IP rate-limited AND authenticated malformed/413 floods charge principal read quota
+    const floodServer = createStreamableHttpServer({
+      runtime,
+      auth: { bearerToken: TOKEN, defaultRole: 'admin', defaultToolsetProfile: 'full' },
+      serverDeps: { clientDeps: { fetchFn: fake.createFetch() } },
+      rateLimiter: new HttpSlidingWindowRateLimiter({
+        maxReadsPerMinute: 2,
+        maxMutationsPerMinute: 1,
+      }),
+    });
+    await new Promise<void>((resolve) => floodServer.listen(0, LOOPBACK_V4, resolve));
+    const fPort = (floodServer.address() as { port: number }).port;
+    try {
+      // Non-POST /mcp hits IP limiter (limit 2 -> 405, 405, 429)
+      expect((await rawHttpRequest({ port: fPort, method: 'GET', path: '/mcp' })).status).toBe(405);
+      expect((await rawHttpRequest({ port: fPort, method: 'DELETE', path: '/mcp' })).status).toBe(
+        405
+      );
+      const flood405 = await rawHttpRequest({ port: fPort, method: 'GET', path: '/mcp' });
+      expect(flood405.status).toBe(429);
+      expect(flood405.headers['retry-after']).toBe('60');
+
+      // Authenticated malformed/1 MiB floods charge principal read quota (limit 2 -> 415, 400, 429, 429+close)
+      expect(
+        (
+          await rawHttpRequest({
+            port: fPort,
+            method: 'POST',
+            path: '/mcp',
+            headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'text/plain' },
+            body: '{}',
+          })
+        ).status
+      ).toBe(415);
+      expect(
+        (
+          await rawHttpRequest({
+            port: fPort,
+            method: 'POST',
+            path: '/mcp',
+            headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+            body: '{bad',
+          })
+        ).status
+      ).toBe(400);
+      expect(
+        (
+          await rawHttpRequest({
+            port: fPort,
+            method: 'POST',
+            path: '/mcp',
+            headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+            body: '{bad-again',
+          })
+        ).status
+      ).toBe(429);
+      const oversizedAfterLimit = await rawHttpRequest({
+        port: fPort,
+        method: 'POST',
+        path: '/mcp',
+        headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: 'x'.repeat(1_048_600),
+      });
+      expect(oversizedAfterLimit.status).toBe(429);
+
+      // R2-PB-06: npm_test_http_challenge charges mutation bucket (limit 1 -> 200, then 429)
+      const testHttpBody = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'npm_test_http_challenge', arguments: { domains: ['app.example.com'] } },
+      });
+      const mcpHeaders = {
+        Authorization: `Bearer ${TOKEN}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      };
+      expect(
+        (
+          await rawHttpRequest({
+            port: fPort,
+            method: 'POST',
+            path: '/mcp',
+            headers: mcpHeaders,
+            body: testHttpBody,
+          })
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await rawHttpRequest({
+            port: fPort,
+            method: 'POST',
+            path: '/mcp',
+            headers: mcpHeaders,
+            body: testHttpBody,
+          })
+        ).status
+      ).toBe(429);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        floodServer.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+
+    // 3. Batch audit aggregation + aborted stream handling + planner nowMs clock wiring
+    let clock = 1_000_000;
+    const batchAudits: HttpAuditRecord[] = [];
+    const batchErrors: string[] = [];
+    const clockServer = createStreamableHttpServer({
+      runtime,
+      auth: { bearerToken: TOKEN, defaultRole: 'admin', defaultToolsetProfile: 'full' },
+      serverDeps: {
+        clientDeps: { fetchFn: fake.createFetch() },
+        nowMs: () => clock,
+      },
+      auditSink: (r) => batchAudits.push(r),
+      errorLogger: (m) => batchErrors.push(m),
+    });
+    await new Promise<void>((resolve) => clockServer.listen(0, LOOPBACK_V4, resolve));
+    const cPort = (clockServer.address() as { port: number }).port;
+    const mcpHeaders = {
+      Authorization: `Bearer ${TOKEN}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    };
+    try {
+      const multiBatch = await rawHttpRequest({
+        port: cPort,
+        method: 'POST',
+        path: '/mcp',
+        headers: mcpHeaders,
+        body: JSON.stringify([
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'npm_list_instances', arguments: {} },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: {
+              name: 'npm_enable_host',
+              arguments: { family: 'proxy-hosts', id: 1, dry_run: true },
+            },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: {
+              name: 'npm_plan_destructive_change',
+              arguments: { action: 'disable', resource_path: '/nginx/proxy-hosts', target_id: 1 },
+            },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 4,
+            method: 'tools/call',
+            params: { name: 'npm_get_proxy_host', arguments: { id: 2 } },
+          },
+        ]),
+      });
+      expect(multiBatch.status).toBe(200);
+      const batchRecord = batchAudits.find((r) => r.tool?.includes('npm_enable_host'));
+      expect(batchRecord?.tool).toBe(
+        'npm_list_instances,npm_enable_host,npm_plan_destructive_change,npm_get_proxy_host'
+      );
+      expect(batchRecord?.resource).toBe('proxy-hosts,/nginx/proxy-hosts');
+      expect(batchRecord?.targetId).toBe('1,2');
+
+      // Advance injected clock > 300s -> plan from batch expires inside shared HybridSafeModePlanner!
+      const planIdMatch = /plan_[0-9a-f]{16}/.exec(multiBatch.body);
+      const codeMatch = /"approvalCode"\s*:\s*"([0-9A-F]{8})"/.exec(multiBatch.body);
+      expect(planIdMatch).not.toBeNull();
+      expect(codeMatch).not.toBeNull();
+      clock += 301_000;
+      const expiredApply = await rawHttpRequest({
+        port: cPort,
+        method: 'POST',
+        path: '/mcp',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
+          params: {
+            name: 'npm_apply_planned_change',
+            arguments: { plan_id: planIdMatch![0], approval_code: codeMatch![1] },
+          },
+        }),
+      });
+      expect(expiredApply.status).toBe(200);
+      expect(expiredApply.body).toContain('PLAN_NOT_FOUND');
+
+      // Aborted/truncated body stream resolves cleanly without hanging or leaking raw stream errors
+      await new Promise<void>((resolve) => {
+        const sock = net.connect({ host: LOOPBACK_V4, port: cPort }, () => {
+          sock.write(
+            [
+              'POST /mcp HTTP/1.1',
+              `Host: ${LOOPBACK_V4}:${cPort}`,
+              `Authorization: Bearer ${TOKEN}`,
+              'Content-Type: application/json',
+              'Content-Length: 500',
+              '',
+              '{"partial":true',
+            ].join('\r\n')
+          );
+          setTimeout(() => {
+            sock.destroy();
+          }, 20);
+        });
+        sock.once('close', () => resolve());
+        sock.once('error', () => resolve());
+      });
+      // Subsequent request succeeds immediately, confirming server stayed healthy with zero unhandled errors
+      const afterAbort = await rawHttpRequest({ port: cPort, method: 'GET', path: '/healthz' });
+      expect(afterAbort.status).toBe(200);
+      expect(batchErrors).toEqual([]);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        clockServer.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
   });
 });

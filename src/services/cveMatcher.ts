@@ -153,6 +153,17 @@ interface CpeMatchRange {
   readonly versionEndIncluding?: string;
 }
 
+const NPM_CPE_TOKENS = ['nginx_proxy_manager', 'nginx-proxy-manager', 'jc21'] as const;
+
+function isNpmCpeCriteria(criteria: string | undefined): boolean {
+  const trimmed = criteria?.trim() ?? '';
+  if (trimmed.length === 0) {
+    return true;
+  }
+  const segments = trimmed.toLowerCase().split(':').slice(3, 5);
+  return segments.some((seg) => NPM_CPE_TOKENS.some((token) => seg.includes(token)));
+}
+
 function collectCpeMatches(cve: Record<string, unknown>): CpeMatchRange[] {
   if (!Array.isArray(cve.configurations)) {
     return [];
@@ -161,7 +172,7 @@ function collectCpeMatches(cve: Record<string, unknown>): CpeMatchRange[] {
   return configs
     .flatMap((cfg) => cfg.nodes ?? [])
     .flatMap((node) => node.cpeMatch ?? [])
-    .filter((match) => match.vulnerable !== false);
+    .filter((match) => match.vulnerable !== false && isNpmCpeCriteria(match.criteria));
 }
 
 function checkEndExcluding(detected: string, upper: string): string | null {

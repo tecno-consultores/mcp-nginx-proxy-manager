@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Tecno Consultores
 
 import * as http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import * as net from 'node:net';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { NpmClient } from '../client/npmClient.js';
 import type { RuntimeConfig } from '../config/inventory.js';
@@ -66,6 +66,7 @@ const MUTATION_TOOL_PREFIXES = [
   'npm_upsert_',
   'npm_request_',
   'npm_renew_',
+  'npm_test_',
   'npm_download_',
   'npm_plan_',
   'npm_apply_',
@@ -184,16 +185,57 @@ function sendUnauthorized(res: http.ServerResponse, origin: string): void {
   );
 }
 
+const HOST_PORT_RE = /^\d{1,5}$/;
+const WHITESPACE_OR_BRACKET_RE = /[\s[\]]/;
+
+function isValidHostPort(portStr: string): boolean {
+  if (!HOST_PORT_RE.test(portStr)) {
+    return false;
+  }
+  const port = Number(portStr);
+  return port >= 1 && port <= 65_535;
+}
+
+function isValidBracketSuffix(rest: string): boolean {
+  return rest === '' || (rest.startsWith(':') && isValidHostPort(rest.slice(1)));
+}
+
+function normalizeBracketedHost(trimmed: string): string {
+  const endBracket = trimmed.indexOf(']');
+  if (endBracket <= 1) {
+    return '';
+  }
+  const inner = trimmed.slice(1, endBracket);
+  if (net.isIP(inner) !== 6) {
+    return '';
+  }
+  return isValidBracketSuffix(trimmed.slice(endBracket + 1)) ? `[${inner}]` : '';
+}
+
+function splitHostAndPort(trimmed: string): string {
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx === -1) {
+    return trimmed;
+  }
+  const host = trimmed.slice(0, colonIdx);
+  return host !== '' && isValidHostPort(trimmed.slice(colonIdx + 1)) ? host : '';
+}
+
+function normalizeUnbracketedHost(trimmed: string): string {
+  if (trimmed === '' || WHITESPACE_OR_BRACKET_RE.test(trimmed)) {
+    return '';
+  }
+  return splitHostAndPort(trimmed);
+}
+
 export function normalizeHostHeader(rawHost: string | undefined): string {
   if (rawHost === undefined) {
     return '';
   }
   const trimmed = rawHost.trim().toLowerCase();
-  if (trimmed.startsWith('[')) {
-    const endBracket = trimmed.indexOf(']');
-    return endBracket > 0 ? trimmed.slice(0, endBracket + 1) : '';
-  }
-  return trimmed.split(':')[0] ?? '';
+  return trimmed.startsWith('[')
+    ? normalizeBracketedHost(trimmed)
+    : normalizeUnbracketedHost(trimmed);
 }
 
 export function normalizeRemoteIp(rawIp: string | undefined): string {
@@ -203,9 +245,20 @@ export function normalizeRemoteIp(rawIp: string | undefined): string {
   return rawIp.startsWith('::ffff:') ? rawIp.slice(7) : rawIp;
 }
 
+function normalizeAllowedHostEntry(entry: string): string {
+  const trimmed = entry.trim().toLowerCase();
+  if (net.isIP(trimmed) === 6) {
+    return `[${trimmed}]`;
+  }
+  return normalizeHostHeader(trimmed);
+}
+
 function isHostAllowed(hostHeader: string | undefined, allowedHosts: readonly string[]): boolean {
   const normalized = normalizeHostHeader(hostHeader);
-  return normalized !== '' && allowedHosts.some((entry) => entry.toLowerCase() === normalized);
+  return (
+    normalized !== '' &&
+    allowedHosts.some((entry) => normalizeAllowedHostEntry(entry) === normalized)
+  );
 }
 
 function isClientAllowed(
@@ -231,29 +284,64 @@ function parseBufferedJson(chunks: readonly Buffer[]): unknown {
   return text === '' ? {} : (JSON.parse(text) as unknown);
 }
 
+interface BodyReaderState {
+  readonly chunks: Buffer[];
+  total: number;
+  settled: boolean;
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (err: Error) => void;
+}
+
+function rejectBodyOnce(state: BodyReaderState, err: Error): void {
+  if (!state.settled) {
+    state.settled = true;
+    state.reject(err);
+  }
+}
+
+function finalizeBodyOnce(state: BodyReaderState): void {
+  if (state.settled) {
+    return;
+  }
+  state.settled = true;
+  try {
+    state.resolve(parseBufferedJson(state.chunks));
+  } catch {
+    state.reject(new Error('INVALID_JSON'));
+  }
+}
+
+function handleBodyChunk(
+  req: http.IncomingMessage,
+  state: BodyReaderState,
+  chunk: Buffer,
+  onData: (chunk: Buffer) => void
+): void {
+  state.total += chunk.length;
+  if (state.total > MAX_BODY_BYTES) {
+    req.off('data', onData);
+    req.pause();
+    rejectBodyOnce(state, new Error('PAYLOAD_TOO_LARGE'));
+    return;
+  }
+  state.chunks.push(chunk);
+}
+
+function handleBodyClose(req: http.IncomingMessage, state: BodyReaderState): void {
+  if (!req.complete) {
+    rejectBodyOnce(state, new Error('REQUEST_ABORTED'));
+  }
+}
+
 function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const onData = (chunk: Buffer): void => {
-      total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
-        req.off('data', onData);
-        req.pause();
-        reject(new Error('PAYLOAD_TOO_LARGE'));
-        return;
-      }
-      chunks.push(chunk);
-    };
+    const state: BodyReaderState = { chunks: [], total: 0, settled: false, resolve, reject };
+    const onData = (chunk: Buffer): void => handleBodyChunk(req, state, chunk, onData);
     req.on('data', onData);
-    req.on('end', () => {
-      try {
-        resolve(parseBufferedJson(chunks));
-      } catch {
-        reject(new Error('INVALID_JSON'));
-      }
-    });
-    req.on('error', reject);
+    req.on('end', () => finalizeBodyOnce(state));
+    req.on('error', (err) => rejectBodyOnce(state, err));
+    req.on('aborted', () => rejectBodyOnce(state, new Error('REQUEST_ABORTED')));
+    req.on('close', () => handleBodyClose(req, state));
   });
 }
 
@@ -261,9 +349,8 @@ function buildResourceMetadata(
   options: StreamableHttpServerOptions,
   serverOrigin: string
 ): Record<string, unknown> {
-  const resource = options.resourceOrigin ?? `${serverOrigin}/mcp`;
   return {
-    resource,
+    resource: `${serverOrigin}/mcp`,
     authorization_servers: [...(options.authorizationServers ?? [])],
     scopes_supported: [...NPM_MCP_SCOPES],
     bearer_methods_supported: ['header'],
@@ -364,47 +451,76 @@ function analyzeRpcCalls(body: unknown): {
   return { calls, readCost, mutationCost };
 }
 
-const UNSET_BODY = Symbol('UNSET_BODY');
+interface BodyParseFailure {
+  readonly ok: false;
+  readonly status: number;
+  readonly errorBody: Record<string, unknown>;
+  readonly destroyOnFinish: boolean;
+}
+
+type ParsedMcpBody = { readonly ok: true; readonly body: unknown } | BodyParseFailure;
 
 function isEmptyBatch(body: unknown): boolean {
   return Array.isArray(body) && body.length === 0;
 }
 
-function sendBodyParseError(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-  err: unknown
-): void {
+function classifyBodyParseError(err: unknown): BodyParseFailure {
   const msg = (err as Error).message;
-  const isTooLarge = msg === 'PAYLOAD_TOO_LARGE';
-  sendJson(res, isTooLarge ? 413 : 400, { error: msg }, isTooLarge ? { connection: 'close' } : {});
-  if (isTooLarge) {
-    req.destroy();
+  if (msg === 'PAYLOAD_TOO_LARGE') {
+    return {
+      ok: false,
+      status: 413,
+      errorBody: { error: 'PAYLOAD_TOO_LARGE' },
+      destroyOnFinish: true,
+    };
   }
+  const safeError = msg === 'INVALID_JSON' ? 'INVALID_JSON' : 'Invalid request body.';
+  return { ok: false, status: 400, errorBody: { error: safeError }, destroyOnFinish: false };
 }
 
-async function parseMcpBodyOrRespond(
-  req: http.IncomingMessage,
-  res: http.ServerResponse
-): Promise<unknown> {
+async function parseMcpBody(req: http.IncomingMessage): Promise<ParsedMcpBody> {
   if (!isJsonContentType(req.headers['content-type'])) {
-    sendJson(res, 415, { error: 'UNSUPPORTED_MEDIA_TYPE' });
-    return UNSET_BODY;
+    return {
+      ok: false,
+      status: 415,
+      errorBody: { error: 'UNSUPPORTED_MEDIA_TYPE' },
+      destroyOnFinish: false,
+    };
   }
   try {
     const body = await readJsonBody(req);
     if (isEmptyBatch(body)) {
-      sendJson(res, 400, {
-        error: 'EMPTY_BATCH',
-        message: 'JSON-RPC batch array must not be empty.',
-      });
-      return UNSET_BODY;
+      return {
+        ok: false,
+        status: 400,
+        errorBody: {
+          error: 'EMPTY_BATCH',
+          message: 'JSON-RPC batch array must not be empty.',
+        },
+        destroyOnFinish: false,
+      };
     }
-    return body;
+    return { ok: true, body };
   } catch (err) {
-    sendBodyParseError(req, res, err);
-    return UNSET_BODY;
+    return classifyBodyParseError(err);
   }
+}
+
+function sendBodyParseError(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  failure: BodyParseFailure,
+  rateLimited: boolean
+): void {
+  if (failure.destroyOnFinish) {
+    res.once('finish', () => req.destroy());
+  }
+  const closeHdr: Record<string, string> = failure.destroyOnFinish ? { connection: 'close' } : {};
+  if (rateLimited) {
+    sendJson(res, 429, { error: 'TOO_MANY_REQUESTS' }, { 'retry-after': '60', ...closeHdr });
+    return;
+  }
+  sendJson(res, failure.status, failure.errorBody, closeHdr);
 }
 
 async function executeMcpTransport(
@@ -423,20 +539,30 @@ async function executeMcpTransport(
   }
 }
 
+function joinUniqueAuditValues(
+  values: readonly (string | number | undefined)[]
+): string | undefined {
+  const unique = [
+    ...new Set(values.map((v) => (v === undefined ? '' : String(v).trim())).filter(Boolean)),
+  ];
+  return unique.length > 0 ? unique.join(',') : undefined;
+}
+
 function recordToolAuditMetadata(
   auditState: RequestAuditState,
   calls: readonly ParsedToolCallInfo[]
 ): void {
-  const first = calls[0];
-  if (!first) {
+  if (calls.length === 0) {
     return;
   }
-  auditState.tool = calls.length === 1 ? first.name : calls.map((c) => c.name).join(',');
-  if (first.resource !== undefined) {
-    auditState.resource = first.resource;
+  auditState.tool = calls.map((c) => c.name).join(',');
+  const resource = joinUniqueAuditValues(calls.map((c) => c.resource));
+  const targetId = joinUniqueAuditValues(calls.map((c) => c.targetId));
+  if (resource !== undefined) {
+    auditState.resource = resource;
   }
-  if (first.targetId !== undefined) {
-    auditState.targetId = first.targetId;
+  if (targetId !== undefined) {
+    auditState.targetId = targetId;
   }
 }
 
@@ -455,13 +581,15 @@ async function handleAuthorizedMcpPost(
   principal: ScopedPrincipal,
   ctx: HttpDispatchContext
 ): Promise<void> {
-  const body = await parseMcpBodyOrRespond(req, res);
-  if (body === UNSET_BODY) {
+  const rateKey = `${getClientIp(req, ctx.options)}:${principal.principalId}`;
+  const parsed = await parseMcpBody(req);
+  if (!parsed.ok) {
+    const rateLimited = !ctx.rateLimiter.allow(rateKey, false, 1);
+    sendBodyParseError(req, res, parsed, rateLimited);
     return;
   }
-  const analyzed = analyzeRpcCalls(body);
+  const analyzed = analyzeRpcCalls(parsed.body);
   recordToolAuditMetadata(ctx.auditState, analyzed.calls);
-  const rateKey = `${getClientIp(req, ctx.options)}:${principal.principalId}`;
   if (!checkMcpRateLimits(ctx.rateLimiter, rateKey, analyzed.readCost, analyzed.mutationCost)) {
     sendJson(res, 429, { error: 'TOO_MANY_REQUESTS' }, { 'retry-after': '60' });
     return;
@@ -476,7 +604,7 @@ async function handleAuthorizedMcpPost(
     principalHasMutate: principal.scopes.has('npm:mutate'),
     principalHasAudit: principal.scopes.has('npm:audit'),
   });
-  await executeMcpTransport(req, res, body, created);
+  await executeMcpTransport(req, res, parsed.body, created);
 }
 
 function getClientIp(req: http.IncomingMessage, options: StreamableHttpServerOptions): string {
@@ -614,6 +742,10 @@ async function dispatchAuthorizedPath(
   sendJson(res, 404, { error: 'NOT_FOUND' });
 }
 
+function isMcpPostRequest(req: http.IncomingMessage): boolean {
+  return req.method === 'POST' && extractPathname(req.url!) === '/mcp';
+}
+
 async function routeHttpRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -625,7 +757,7 @@ async function routeHttpRequest(
     return;
   }
   const clientIp = getClientIp(req, ctx.options);
-  if (extractPathname(req.url!) !== '/mcp' && !ctx.rateLimiter.allow(clientIp, false)) {
+  if (!isMcpPostRequest(req) && !ctx.rateLimiter.allow(clientIp, false)) {
     sendJson(res, 429, { error: 'TOO_MANY_REQUESTS' }, { 'retry-after': '60' });
     return;
   }
@@ -729,13 +861,23 @@ function handleRequestError(
   }
 }
 
+function buildPlannerInitOptions(
+  signingSecret: string | undefined,
+  nowMs: (() => number) | undefined
+) {
+  return {
+    ...(signingSecret ? { signingSecret } : {}),
+    ...(nowMs ? { now: nowMs } : {}),
+  };
+}
+
 function resolveSharedPlanner(options: StreamableHttpServerOptions): HybridSafeModePlanner {
-  const existing = options.serverDeps?.planner;
-  if (existing) {
-    return existing;
+  if (options.serverDeps?.planner) {
+    return options.serverDeps.planner;
   }
-  const secret = options.runtime.planSigningSecret;
-  return new HybridSafeModePlanner(secret ? { signingSecret: secret } : {});
+  return new HybridSafeModePlanner(
+    buildPlannerInitOptions(options.runtime.planSigningSecret, options.serverDeps?.nowMs)
+  );
 }
 
 function createSharedHttpState(options: StreamableHttpServerOptions): SharedHttpRuntimeState {
@@ -750,19 +892,34 @@ function createSharedHttpState(options: StreamableHttpServerOptions): SharedHttp
   };
 }
 
-function formatBoundAddress(info: AddressInfo): string {
+function formatBoundAddress(info: net.AddressInfo): string {
   const isWildcard = info.address === '0.0.0.0' || info.address === '::';
   const host = isWildcard ? LOOPBACK_V4 : info.address;
   const formatted = host.includes(':') ? `[${host}]` : host;
   return `http://${formatted}:${info.port}`;
 }
 
-function resolveBoundOrigin(server: http.Server, explicit?: string): string {
-  if (explicit) {
-    return explicit;
+function trimTrailingSlashes(value: string): string {
+  let out = value.trim();
+  while (out.endsWith('/')) {
+    out = out.slice(0, -1);
   }
+  return out;
+}
+
+function normalizeResourceOrigin(raw: string): string {
+  const noSlash = trimTrailingSlashes(raw);
+  return noSlash.endsWith('/mcp') ? trimTrailingSlashes(noSlash.slice(0, -4)) : noSlash;
+}
+
+function resolveServerAddressOrigin(server: http.Server): string {
   const addr = server.address();
   return addr && typeof addr === 'object' ? formatBoundAddress(addr) : `http://${LOOPBACK_V4}`;
+}
+
+function resolveBoundOrigin(server: http.Server, explicit?: string): string {
+  const normalized = explicit ? normalizeResourceOrigin(explicit) : '';
+  return normalized !== '' ? normalized : resolveServerAddressOrigin(server);
 }
 
 export function createStreamableHttpServer(options: StreamableHttpServerOptions): http.Server {

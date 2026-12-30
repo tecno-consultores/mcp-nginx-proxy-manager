@@ -38,9 +38,37 @@ QA_GID="$(id -g)"
 GRAPH_JSON="${REPO_ROOT}/graphify-out/graph.json"
 
 if [[ "${FORCE_ALL}" == "false" ]] && [[ -f "${GRAPH_JSON}" ]]; then
-  newer_count="$(find "${REPO_ROOT}/src" -type f -name '*.ts' -newer "${GRAPH_JSON}" 2>/dev/null | wc -l | tr -d ' ')"
+  watch_dirs=()
+  for rel_dir in src tests scripts; do
+    if [[ -d "${REPO_ROOT}/${rel_dir}" ]]; then
+      watch_dirs+=("${REPO_ROOT}/${rel_dir}")
+    fi
+  done
+
+  newer_count=0
+  if [[ "${#watch_dirs[@]}" -gt 0 ]]; then
+    dir_newer="$(find "${watch_dirs[@]}" \( -type d -o -type f \) -newer "${GRAPH_JSON}" 2>/dev/null | wc -l | tr -d ' ')"
+    newer_count=$((newer_count + dir_newer))
+  fi
+
+  shopt -s nullglob
+  cfg_files=(
+    "${REPO_ROOT}/package.json"
+    "${REPO_ROOT}"/tsconfig*.json
+    "${REPO_ROOT}"/vitest*.ts
+    "${REPO_ROOT}/eslint.config.mjs"
+  )
+  shopt -u nullglob
+  if [[ "${#cfg_files[@]}" -gt 0 ]]; then
+    for cfg_file in "${cfg_files[@]}"; do
+      if [[ -f "${cfg_file}" && "${cfg_file}" -nt "${GRAPH_JSON}" ]]; then
+        newer_count=$((newer_count + 1))
+      fi
+    done
+  fi
+
   if [[ "${newer_count}" == "0" ]]; then
-    echo "✅ [Graphify] graphify-out/graph.json is up to date (0 newer src/*.ts files)."
+    echo "✅ [Graphify] graphify-out/graph.json is up to date (0 newer source/test/script/config entries)."
     exit 0
   fi
 fi

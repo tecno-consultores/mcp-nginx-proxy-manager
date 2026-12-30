@@ -73,50 +73,27 @@
         },
         {
           "source": "src/tools",
-          "forbidden": [
-            "src/runtime",
-            "src/cli",
-            "src/cli.ts"
-          ]
+          "forbidden": ["src/runtime", "src/cli", "src/cli.ts"]
         },
         {
           "source": "src/resources",
-          "forbidden": [
-            "src/runtime",
-            "src/cli",
-            "src/cli.ts"
-          ]
+          "forbidden": ["src/runtime", "src/cli", "src/cli.ts"]
         },
         {
           "source": "src/prompts",
-          "forbidden": [
-            "src/runtime",
-            "src/cli",
-            "src/cli.ts"
-          ]
+          "forbidden": ["src/runtime", "src/cli", "src/cli.ts"]
         },
         {
           "source": "src/server",
-          "forbidden": [
-            "src/runtime",
-            "src/cli",
-            "src/cli.ts"
-          ]
+          "forbidden": ["src/runtime", "src/cli", "src/cli.ts"]
         },
         {
           "source": "src/runtime",
-          "forbidden": [
-            "src/cli",
-            "src/cli.ts"
-          ]
+          "forbidden": ["src/cli", "src/cli.ts"]
         },
         {
           "source": "src",
-          "forbidden": [
-            "scripts",
-            "architecture",
-            "tests"
-          ]
+          "forbidden": ["scripts", "architecture", "tests"]
         }
       ]
     }

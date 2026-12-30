@@ -362,6 +362,44 @@ describe('REQ-029 & REQ-037: Assisted upgrade command (npx cache pruning, pure J
     expect(await runCliAsync(['upgrade', '--unknown'], createIo().io)).toBe(EXIT_CONFIG);
     expect(await runCliAsync(['upgrade', '--dir'], createIo().io)).toBe(EXIT_CONFIG);
     expect(await runCliAsync(['upgrade', '--dir='], createIo().io)).toBe(EXIT_CONFIG);
+
+    // Invalid NPM_OFFLINE=bogus fails closed with exit 2 (zero network egress)
+    let bogusFetched = false;
+    const bogusOfflineIo = createIo({
+      env: { NPM_OFFLINE: 'bogus' },
+      deps: {
+        homeDir: home,
+        npmFetchFn: async () => {
+          bogusFetched = true;
+          return new Response('{}', { status: 200 });
+        },
+      },
+    });
+    expect(await runCliAsync(['upgrade'], bogusOfflineIo.io)).toBe(EXIT_CONFIG);
+    expect(bogusFetched).toBe(false);
+    expect(bogusOfflineIo.err.join('\n')).toContain('Invalid boolean');
+
+    // Empty npm_config_cache='' falls back to NPM_CONFIG_CACHE
+    const fallbackCache = path.join(home, 'fallback-npm-cache');
+    const fbPkg = path.join(
+      fallbackCache,
+      '_npx',
+      'hash-fb',
+      'node_modules',
+      ...PACKAGE_NAME.split('/')
+    );
+    fs.mkdirSync(fbPkg, { recursive: true });
+    const emptyLowerCacheIo = createIo({
+      env: { npm_config_cache: '  ', NPM_CONFIG_CACHE: fallbackCache, NPM_OFFLINE: 'true' },
+      deps: { homeDir: home, currentVersion: '1.0.0' },
+    });
+    expect(await runCliAsync(['upgrade', '--dry-run', '--json'], emptyLowerCacheIo.io)).toBe(
+      EXIT_OK
+    );
+    const fbReport = JSON.parse(emptyLowerCacheIo.out.join('\n')) as {
+      targeted_paths: string[];
+    };
+    expect(fbReport.targeted_paths).toContain(fbPkg);
   });
 
   it('REQ-029 & REQ-037 blocks symlinked npxRoot and symlink traversal inside _npx cache fail-closed', async () => {

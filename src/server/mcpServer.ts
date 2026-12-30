@@ -55,10 +55,13 @@ export function buildClientsMap(
   return map;
 }
 
+function clientSupportsFormElicitation(server: McpServer): boolean {
+  return Boolean(server.server.getClientCapabilities()?.elicitation?.form);
+}
+
 function buildMcpElicitApproval(server: McpServer): (message: string) => Promise<boolean | null> {
   return async (message: string): Promise<boolean | null> => {
-    const caps = server.server.getClientCapabilities();
-    if (!caps?.elicitation) {
+    if (!clientSupportsFormElicitation(server)) {
       return null;
     }
     const result = await server.server.elicitInput({
@@ -151,7 +154,10 @@ function createPlannerFromOptions(options: NpmMcpServerOptions): HybridSafeModeP
     return options.planner;
   }
   const secret = options.runtime.planSigningSecret;
-  return new HybridSafeModePlanner(secret ? { signingSecret: secret } : {});
+  return new HybridSafeModePlanner({
+    ...(secret ? { signingSecret: secret } : {}),
+    ...(options.nowMs ? { now: options.nowMs } : {}),
+  });
 }
 
 export function createNpmMcpServer(options: NpmMcpServerOptions): CreatedNpmMcpServer {

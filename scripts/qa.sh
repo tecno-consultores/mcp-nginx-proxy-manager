@@ -30,11 +30,12 @@ run_qa_offline() {
 
 run_qa_net() {
   docker run --rm --restart=no \
+    --pids-limit 512 --memory "${QA_MEM_LIMIT:-4g}" \
     --security-opt=no-new-privileges:true --cap-drop=ALL \
     -u "${QA_UID}:${QA_GID}" \
     -e HOME=/tmp -e NPM_CONFIG_CACHE=/tmp/.npm -e PNPM_HOME=/tmp/.pnpm \
     -e pnpm_config_store_dir=/tmp/.pnpm-store -e pnpm_config_manage_package_manager_versions=false \
-    -e NODE_OPTIONS="--max-old-space-size=4096" \
+    -e NODE_OPTIONS="--max-old-space-size=3072" \
     -v "${REPO_ROOT}:/app" -w /app \
     "${NODE_IMAGE}" "$@"
 }
@@ -167,7 +168,6 @@ child.stdout.on("data", (chunk) => {
       msg.result.tools.length === 24
     ) {
       toolsOk = true;
-      clearTimeout(timer);
       child.stdin.end();
       child.kill("SIGTERM");
     }
@@ -225,21 +225,22 @@ run_docker_smoke() (
   fi
   echo "▶ [QA-11X] Verified non-root runtime UID=${uid}."
 
-  docker run -d --restart=no \
-    --name "${ctr}" \
-    --read-only \
-    --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-    --tmpfs /app/output:rw,noexec,nosuid,size=32m \
-    --security-opt=no-new-privileges:true --cap-drop=ALL \
-    --health-interval=2s --health-start-period=1s --health-timeout=3s --health-retries=10 \
-    -e "NPM_URL=http://127.0.0.1:81" \
-    -e "NPM_EMAIL=smoke@example.com" \
-    -e "NPM_PASSWORD=${smoke_pw}" \
-    -e "MCP_HTTP_TOKEN=${smoke_tok}" \
-    -e "MCP_HTTP_HOST=0.0.0.0" \
-    -e "MCP_HTTP_PORT=3100" \
-    -e "MCP_HTTP_ALLOWED_CIDRS=127.0.0.0/8,172.16.0.0/12,10.0.0.0/8,::1/128" \
-    "${img}" serve --http >/dev/null
+  NPM_PASSWORD="${smoke_pw}" MCP_HTTP_TOKEN="${smoke_tok}" \
+    docker run -d --restart=no --network none \
+      --name "${ctr}" \
+      --read-only \
+      --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+      --tmpfs /app/output:rw,noexec,nosuid,nodev,size=32m \
+      --security-opt=no-new-privileges:true --cap-drop=ALL \
+      --health-interval=2s --health-start-period=1s --health-timeout=3s --health-retries=10 \
+      -e "NPM_URL=http://127.0.0.1:81" \
+      -e "NPM_EMAIL=smoke@example.com" \
+      -e NPM_PASSWORD \
+      -e MCP_HTTP_TOKEN \
+      -e "MCP_HTTP_HOST=0.0.0.0" \
+      -e "MCP_HTTP_PORT=3100" \
+      -e "MCP_HTTP_ALLOWED_CIDRS=127.0.0.0/8,172.16.0.0/12,10.0.0.0/8,::1/128" \
+      "${img}" serve --http >/dev/null
 
   status="starting"
   for i in $(seq 1 20); do
@@ -255,7 +256,7 @@ run_docker_smoke() (
     exit 1
   fi
 
-  docker exec -e "SMOKE_TOK=${smoke_tok}" "${ctr}" node -e '
+  SMOKE_TOK="${smoke_tok}" docker exec -e SMOKE_TOK "${ctr}" node -e '
     (async () => {
       const h = await fetch("http://127.0.0.1:3100/healthz");
       if (h.status !== 200) throw new Error("Expected 200 /healthz, got " + h.status);
@@ -294,6 +295,9 @@ case "${CMD}" in
   mutation)
     run_qa_offline sh -c 'if ! command -v ps >/dev/null 2>&1; then mkdir -p /tmp/bin && printf "%s\n" "#!/bin/sh" "ppid=\"\"; while [ \$# -gt 0 ]; do if [ \"\$1\" = \"--ppid\" ] && [ -n \"\$2\" ]; then ppid=\"\$2\"; shift 2; continue; fi; shift; done" "[ -z \"\$ppid\" ] && exit 1; found=0" "for f in /proc/[0-9]*/stat; do [ -r \"\$f\" ] || continue; line=\$(cat \"\$f\" 2>/dev/null) || continue; rest=\${line##*) }; set -- \$rest; if [ \"\$2\" = \"\$ppid\" ]; then pid=\${f#/proc/}; echo \"\${pid%/stat}\"; found=1; fi; done" "[ \"\$found\" -eq 1 ] && exit 0 || exit 1" > /tmp/bin/ps && chmod +x /tmp/bin/ps && export PATH="/tmp/bin:$PATH"; fi && pnpm run test:mutation'
     ;;
+  audit)
+    run_qa_net pnpm audit --prod --audit-level=high
+    ;;
   security)
     run_qa_net pnpm audit --prod --audit-level=high
     bash "${REPO_ROOT}/scripts/verificar-secretos.sh"
@@ -310,7 +314,7 @@ case "${CMD}" in
     run_pack
     ;;
   -h | --help)
-    echo "Usage: ./scripts/qa.sh [lock|install|build|typecheck|lint|format|format-write|unit|chaos|bats|mutation|security|pack|docker-smoke|integration|clean|all]"
+    echo "Usage: ./scripts/qa.sh [lock|install|build|typecheck|lint|format|format-write|unit|chaos|bats|mutation|audit|security|pack|docker-smoke|integration|clean|all]"
     ;;
   *)
     echo "ERROR: Unknown target '${CMD}'" >&2

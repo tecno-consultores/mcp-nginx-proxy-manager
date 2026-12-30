@@ -15,10 +15,12 @@ import {
   isIpInCidr,
   isLinkLocalOrMetadataIp,
   isLocalOrPrivateIp,
+  isValidCidrOrIp,
 } from '../../src/security/ipCidr.js';
 import { REDACTED, redactOutbound } from '../../src/security/redactor.js';
 import {
   validateForwardDomainName,
+  validateHostOrIp,
   validateHostname,
   validateLocationPath,
   validateStrictUserId,
@@ -195,13 +197,17 @@ describe('L14 Enterprise Property-Based, Metamorphic, Bounded Fuzzing & Stateful
       }
 
       // IPv4-mapped IPv6 parity & <96 rejection
+      expect(isValidCidrOrIp(`${net}/${p1}`)).toBe(true);
+      expect(isValidCidrOrIp(`::ffff:${net}/${96 + p1}`)).toBe(true);
       expect(isIpInCidr(`::ffff:${ip}`, `${net}/${p1}`)).toBe(isIpInCidr(ip, `${net}/${p1}`));
       expect(isIpInCidr(ip, `::ffff:${net}/${96 + p1}`)).toBe(isIpInCidr(ip, `${net}/${p1}`));
       const badMappedPrefix = rng.int(0, 95);
+      expect(isValidCidrOrIp(`::ffff:${net}/${badMappedPrefix}`)).toBe(false);
       expect(isIpInCidr(ip, `::ffff:${net}/${badMappedPrefix}`)).toBe(false);
 
       // Zero trailing-slash or malformed prefix allow-all bypasses
       for (const badSuffix of ['', ' ', '-1', 'abc', '33', '999', '+8', '8.5']) {
+        expect(isValidCidrOrIp(`${net}/${badSuffix}`)).toBe(false);
         expect(isIpInCidr(ip, `${net}/${badSuffix}`)).toBe(false);
       }
     }
@@ -287,6 +293,25 @@ describe('L14 Enterprise Property-Based, Metamorphic, Bounded Fuzzing & Stateful
       const uid = rng.int(1, 1_000_000);
       expect(validateStrictUserId(uid)).toBe(String(uid));
       expect(validateStrictUserId(String(uid))).toBe(String(uid));
+
+      // Non-canonical inet_aton IPv4 literals (decimal int, hex, octal, mixed-radix) must always fail closed
+      const a = rng.int(1, 223);
+      const b = rng.int(0, 255);
+      const c = rng.int(0, 255);
+      const d = rng.int(1, 254);
+      const intVal = ((a << 24) | (b << 16) | (c << 8) | d) >>> 0;
+      for (const nonCanonical of [
+        String(intVal),
+        `0x${intVal.toString(16)}`,
+        `0${intVal.toString(8)}`,
+        `0x${a.toString(16)}.${b}.${c}.${d}`,
+        `${a}.${b}.${c}.0x${d.toString(16)}`,
+        `0${a.toString(8)}.${b}.${c}.${d}`,
+      ]) {
+        expect(() => validateHostname(nonCanonical)).toThrow(NpmValidationError);
+        expect(() => validateHostOrIp(nonCanonical)).toThrow(NpmValidationError);
+        expect(() => validateForwardDomainName(nonCanonical)).toThrow(NpmValidationError);
+      }
     }
 
     // 2. 150 random fuzz strings across all 4 validators must either succeed safely or throw NpmValidationError only

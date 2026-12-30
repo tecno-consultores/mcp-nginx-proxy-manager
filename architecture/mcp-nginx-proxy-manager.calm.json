@@ -30,8 +30,8 @@
     {
       "unique-id": "local-fleet-inventory",
       "node-type": "system",
-      "name": "Local Fleet Inventory, Confined NPM_OUTPUT_DIR, _npx Cache & Optional Log Mount (0600)",
-      "description": "Operator-managed chmod 0600 YAML/JSON fleet inventory referencing credentials exclusively by env var names (*_env), NPM_OUTPUT_DIR-confined 0600 atomic O_NOFOLLOW golden drift snapshots / SARIF 2.1.0 / binary ZIP cert exports, anti-symlink ~/.npm/_npx cache pruning, and optional async O_NOFOLLOW Nginx log_dir fallback for NPM < 2.17."
+      "name": "Local Fleet Inventory, Confined NPM_OUTPUT_DIR, HTTP Audit Log, _npx Cache & Optional Log Mount (0600)",
+      "description": "Operator-managed chmod 0600 YAML/JSON fleet inventory referencing credentials exclusively by env var names (*_env), NPM_OUTPUT_DIR-confined 0600 atomic O_NOFOLLOW golden drift snapshots / SARIF 2.1.0 / binary ZIP cert exports, separate operator-configured MCP_HTTP_AUDIT_LOG_PATH async O_APPEND|O_NOFOLLOW 0600 NDJSON HTTP audit logs, anti-symlink ~/.npm/_npx cache pruning, and optional async O_NOFOLLOW Nginx log_dir fallback for NPM < 2.17."
     },
     {
       "unique-id": "npm-fleet",
@@ -48,8 +48,8 @@
     {
       "unique-id": "nvd-cve-feed",
       "node-type": "system",
-      "name": "Opt-In NIST NVD v2.0 CVE Feed (Air-Gap Bypassable)",
-      "description": "Optional external HTTPS NVD v2.0 CVSS/CPE version-aware lookup merged with bundled offline NPM/OpenResty CVE seed advisories; completely disabled when NPM_OFFLINE=true."
+      "name": "Bundled Offline NPM CVE Advisories & Opt-In NIST NVD v2.0 Feed (Air-Gap Bypassable)",
+      "description": "Bundled offline Nginx Proxy Manager CVE seed advisories paired with opt-in external HTTPS NIST NVD v2.0 CVSS/CPE version-aware lookups; external NVD queries are disabled when NPM_OFFLINE=true."
     },
     {
       "unique-id": "npm-registry",
@@ -71,7 +71,7 @@
     },
     {
       "unique-id": "rel-mcp-to-local-files",
-      "description": "TOCTOU-free O_NOFOLLOW 0600 reads of fleet inventory/RBAC/Ed25519 keys, async O_NOFOLLOW 500-line/50MiB log_dir reads on NPM <2.17, anti-symlink ~/.npm/_npx pruning, and NPM_OUTPUT_DIR-confined atomic 0600 writes of SARIF 2.1.0 / golden drift snapshots / ZIP cert bundles / audit NDJSON.",
+      "description": "TOCTOU-free O_NOFOLLOW 0600 reads of fleet inventory/RBAC/Ed25519 keys, async O_NOFOLLOW 500-line/50MiB log_dir reads on NPM <2.17, anti-symlink ~/.npm/_npx pruning, NPM_OUTPUT_DIR-confined atomic 0600 writes of SARIF 2.1.0 / golden drift snapshots / ZIP cert bundles, and separate MCP_HTTP_AUDIT_LOG_PATH async O_APPEND|O_NOFOLLOW 0600 NDJSON audit logs.",
       "relationship-type": {
         "connects": {
           "source": { "node": "mcp-npm-server" },
@@ -130,19 +130,12 @@
           "config": {
             "control-id": "QA-11X-SEC-10",
             "name": "Zero Cleartext Secrets, Confined Output Dir, and Fail-Closed Redaction",
-            "description": "Multi-instance inventories store only env var references (*_env); MCP local file I/O is confined strictly inside NPM_OUTPUT_DIR with atomic O_NOFOLLOW 0600 writes; private keys, DNS provider credentials, passwords, Basic/Bearer headers, TOTP seeds, backup codes, and JWTs are scrubbed recursively."
+            "description": "Multi-instance inventories store only env var references (*_env); MCP local file I/O is confined strictly inside NPM_OUTPUT_DIR with atomic O_NOFOLLOW 0600 writes, while HTTP audit logging writes separately to operator-configured MCP_HTTP_AUDIT_LOG_PATH via async O_APPEND|O_NOFOLLOW 0600 NDJSON; private keys, DNS provider credentials, passwords, Basic/Bearer headers, TOTP seeds, backup codes, and JWTs are scrubbed recursively."
           }
         }
       ],
-      "nodes": [
-        "mcp-npm-server",
-        "local-fleet-inventory",
-        "npm-fleet"
-      ],
-      "relationships": [
-        "rel-mcp-to-local-files",
-        "rel-mcp-to-npm"
-      ]
+      "nodes": ["mcp-npm-server", "local-fleet-inventory", "npm-fleet"],
+      "relationships": ["rel-mcp-to-local-files", "rel-mcp-to-npm"]
     },
     "hybrid-safe-mode-and-s1-s8-guardrails": {
       "enabled": true,
@@ -157,13 +150,8 @@
           }
         }
       ],
-      "nodes": [
-        "mcp-npm-server",
-        "npm-fleet"
-      ],
-      "relationships": [
-        "rel-mcp-to-npm"
-      ]
+      "nodes": ["mcp-npm-server", "npm-fleet"],
+      "relationships": ["rel-mcp-to-npm"]
     },
     "external-ssrf-and-http-rbac-boundary": {
       "enabled": true,

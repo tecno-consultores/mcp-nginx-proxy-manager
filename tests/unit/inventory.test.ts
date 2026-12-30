@@ -164,6 +164,7 @@ describe('REQ-001, REQ-002, REQ-031, REQ-032 & REQ-034: Config & Multi-Instance 
     });
     expect(cfg.defaultInstanceId).toBe('prod');
     expect(cfg.instances.size).toBe(2);
+    expect(cfg.protectedDomainsExplicit).toBe(true);
     const prod = cfg.instances.get('prod')!;
     expect(prod.allowWrites).toBe(true);
     expect(prod.proxyDefaults.caching_enabled).toBe(true);
@@ -196,6 +197,25 @@ describe('REQ-001, REQ-002, REQ-031, REQ-032 & REQ-034: Config & Multi-Instance 
     const rootClear = path.join(dir, 'root-clear.yaml');
     fs.writeFileSync(rootClear, 'token: leaked\ninstances: {}\n', { mode: 0o600 });
     expect(() => loadRuntimeConfig({ NPM_INVENTORY_FILE: rootClear })).toThrow(NpmSecurityError);
+
+    for (const secretKey of [
+      'api_key',
+      'apikey',
+      'access_token',
+      'refresh_token',
+      'npm_password',
+      'cf-access-client-secret',
+    ]) {
+      const p = path.join(dir, `clear-${secretKey}.yaml`);
+      fs.writeFileSync(
+        p,
+        `instances:\n  a:\n    url: http://127.0.0.1:81\n    email: a@b.com\n    ${secretKey}: leaked\n`,
+        { mode: 0o600 }
+      );
+      expect(() => loadRuntimeConfig({ NPM_INVENTORY_FILE: p }), secretKey).toThrow(
+        NpmSecurityError
+      );
+    }
   });
 
   it('REQ-001 validates config edge cases and helpers', () => {
@@ -211,6 +231,8 @@ describe('REQ-001, REQ-002, REQ-031, REQ-032 & REQ-034: Config & Multi-Instance 
     expect(() => normalizeNpmUrl('')).toThrow(NpmConfigError);
     expect(() => normalizeNpmUrl('not-a-url')).toThrow(NpmConfigError);
     expect(() => normalizeNpmUrl('ftp://host:81')).toThrow(NpmConfigError);
+    expect(() => normalizeNpmUrl('http://127.0.0.1:81?foo=1')).toThrow(NpmConfigError);
+    expect(() => normalizeNpmUrl('http://127.0.0.1:81#frag')).toThrow(NpmConfigError);
 
     expect(() =>
       loadRuntimeConfig({ NPM_URL: 'http://127.0.0.1:81', NPM_EMAIL: 'a@b.com' })
@@ -316,11 +338,59 @@ describe('REQ-001, REQ-002, REQ-031, REQ-032 & REQ-034: Config & Multi-Instance 
     const autoDefault = loadRuntimeConfig({
       NPM_INVENTORY_FILE: writeInv(
         'autodef.yaml',
-        'instances:\n  first:\n    url: http://127.0.0.1:81\n    email: a@b.com\n    password_env: OK_PASS\n    totp_secret_env: UNSET_TOTP\n'
+        [
+          'instances:',
+          '  first:',
+          '    url: http://127.0.0.1:81',
+          '    email: a@b.com',
+          '    password_env: OK_PASS',
+          '    totp_secret_env: BLANK_TOTP',
+          '    cf_access_client_id_env: constructor',
+          '    cf_access_client_secret_env: UNDEF_VAR',
+        ].join('\n')
       ),
       OK_PASS: 'pw',
+      BLANK_TOTP: '   ',
+      UNDEF_VAR: undefined,
     });
     expect(autoDefault.defaultInstanceId).toBe('first');
+    expect(autoDefault.protectedDomainsExplicit).toBe(false);
     expect(autoDefault.instances.get('first')!.totpSecret).toBeUndefined();
+    expect(autoDefault.instances.get('first')!.cfAccessClientId).toBeUndefined();
+    expect(autoDefault.instances.get('first')!.cfAccessClientSecret).toBeUndefined();
+
+    // Prototype property names in password_env must be rejected via Object.hasOwn
+    expect(() =>
+      loadRuntimeConfig({
+        NPM_INVENTORY_FILE: writeInv(
+          'proto.yaml',
+          'instances:\n  a:\n    url: http://127.0.0.1:81\n    email: a@b.com\n    password_env: toString\n'
+        ),
+      })
+    ).toThrow(NpmConfigError);
+
+    // Invalid YAML syntax throws redacted NpmConfigError (exit 2, no secret leak)
+    const badYamlPath = writeInv('syntax.yaml', 'instances: [unclosed Bearer secretleak123456\n');
+    try {
+      loadRuntimeConfig({ NPM_INVENTORY_FILE: badYamlPath });
+      expect.unreachable('expected NpmConfigError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(NpmConfigError);
+      expect((err as NpmConfigError).message).toContain('[REDACTED]');
+      expect((err as NpmConfigError).message).not.toContain('secretleak123456');
+    }
+
+    // Invalid YAML instance IDs (blank, whitespace, control characters) rejected with NpmConfigError
+    for (const [name, badIdYaml] of [
+      ['empty-id.yaml', 'instances:\n  "":\n    url: http://127.0.0.1:81\n'],
+      ['blank-id.yaml', 'instances:\n  "   ":\n    url: http://127.0.0.1:81\n'],
+      ['space-id.yaml', 'instances:\n  "prod edge":\n    url: http://127.0.0.1:81\n'],
+      ['ctrl-id.yaml', 'instances:\n  "prod\\x1f":\n    url: http://127.0.0.1:81\n'],
+    ] as const) {
+      expect(
+        () => loadRuntimeConfig({ NPM_INVENTORY_FILE: writeInv(name, badIdYaml) }),
+        name
+      ).toThrow(NpmConfigError);
+    }
   });
 });

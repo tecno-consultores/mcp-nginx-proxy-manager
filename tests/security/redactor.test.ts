@@ -33,9 +33,12 @@ describe('REQ-004 & REQ-030: Recursive Fail-Closed Exact-Key Redactor', () => {
         cookie: 'sid=123',
         'set-cookie': 'sid=456',
         cf_access_client_secret: 'cf-sec',
+        'cf-access-client-secret': 'cf-hdr-sec',
+        'CF-Access-Client-Secret': 'cf-hdr-upper',
         totp_secret: 'totp',
         api_key: 'ak',
         apikey: 'ak2',
+        api_token: 'atok',
         access_token: 'at',
         refresh_token: 'rt',
         client_secret: 'cs',
@@ -51,7 +54,7 @@ describe('REQ-004 & REQ-030: Recursive Fail-Closed Exact-Key Redactor', () => {
     };
 
     const scrubbed = redactOutbound(source) as Record<string, any>;
-    expect(SENSITIVE_KEYS.size).toBeGreaterThanOrEqual(25);
+    expect(SENSITIVE_KEYS.size).toBeGreaterThanOrEqual(27);
     expect(scrubbed.items[0].password).toBe(REDACTED);
     expect(scrubbed.meta.dns_provider_credentials).toBe(REDACTED);
     expect(scrubbed.meta.certificate_key).toBe(REDACTED);

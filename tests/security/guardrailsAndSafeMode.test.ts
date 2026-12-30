@@ -18,6 +18,7 @@ import {
   assertProtectedDomainsClear,
   assertStreamTargetClear,
   assertWriteGates,
+  isAccountOrSettingsPath,
   matchedProtectedDomains,
 } from '../../src/security/guardrails.js';
 import {
@@ -97,9 +98,23 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
   });
 
   it('REQ-011 & REQ-033 enforces D13 /tokens oracle, write gates, npm:audit scope, S6, S8, and advanced_config latch', () => {
-    expectRefusal(() => assertNotTokenOracle('/tokens'), 'D13');
-    expectRefusal(() => assertNotTokenOracle(' /TOKENS/2fa '), 'D13');
-    expectRefusal(() => assertNotTokenOracle('/nginx/../tokens'), 'D13');
+    for (const tokenBypass of [
+      '/tokens',
+      ' /TOKENS/2fa ',
+      '//tokens',
+      '///tokens/2fa',
+      '/tokens?foo=1',
+      '/tokens#frag',
+      '/%74okens',
+      '/tokens%2F2fa',
+      '/nginx/../tokens',
+      '/nginx/..',
+      '/nginx/.',
+      '/nginx/%2e%2e/tokens',
+      '/%zz',
+    ]) {
+      expectRefusal(() => assertNotTokenOracle(tokenBypass), 'D13');
+    }
     expect(() => assertNotTokenOracle('/nginx/proxy-hosts')).not.toThrow();
 
     const roRuntime = makeRuntime();
@@ -140,13 +155,30 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
     const advRuntime = makeRuntime({ NPM_ALLOW_ADVANCED_CONFIG: 'true' });
     expect(() => assertAdvancedConfigAllowed(advRuntime, 'add_header X-Test 1;')).not.toThrow();
 
-    // S6 path-prefix latch on /users & /settings (non-account paths allowed when S6 off)
-    expectRefusal(() => assertAccountMutationAllowed(roRuntime, '/users'), 'S6');
-    expectRefusal(() => assertAccountMutationAllowed(roRuntime, '/users/2/2fa'), 'S6');
-    expectRefusal(() => assertAccountMutationAllowed(roRuntime, '/settings/default-site'), 'S6');
+    // S6 path-prefix latch on /users & /settings with canonicalization & traversal/percent fail-closed
+    for (const s6Path of [
+      '/users',
+      '/users/2/2fa',
+      '//users/2',
+      '/USERS/2',
+      '/%75sers/2',
+      '/users%2f2',
+      '/users?expand=1',
+      '/settings/default-site',
+      '/settings#default',
+      '/%73ettings/default-site',
+    ]) {
+      expect(isAccountOrSettingsPath(s6Path), s6Path).toBe(true);
+      expectRefusal(() => assertAccountMutationAllowed(roRuntime, s6Path), 'S6');
+    }
+    expect(isAccountOrSettingsPath('/nginx/proxy-hosts')).toBe(false);
     expect(() => assertAccountMutationAllowed(roRuntime, '/nginx/proxy-hosts')).not.toThrow();
     const accRuntime = makeRuntime({ NPM_ALLOW_ACCOUNT_MUTATION: 'true' });
     expect(() => assertAccountMutationAllowed(accRuntime, '/users/2')).not.toThrow();
+    for (const malformedS6 of ['/users/..', '/users/.', '/nginx/../users', '/%zz']) {
+      expectRefusal(() => isAccountOrSettingsPath(malformedS6), 'S6');
+      expectRefusal(() => assertAccountMutationAllowed(accRuntime, malformedS6), 'S6');
+    }
 
     // S8 cert export latch
     expectRefusal(() => assertCertExportAllowed(roRuntime), 'S8');
@@ -172,6 +204,28 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
     fake.users.set(3, { id: 3, name: 'No Email User' });
     await expectRefusalAsync(assertNotSelfAccount(client, 3), 'S7');
     await expect(assertNotSelfAccount(client, '../tokens')).rejects.toThrow(NpmValidationError);
+    await expect(assertNotSelfAccount(client, '999999999999999999999999')).rejects.toThrow(
+      NpmValidationError
+    );
+    await expect(assertNotSelfAccount(client, Number.MAX_SAFE_INTEGER + 1)).rejects.toThrow(
+      NpmValidationError
+    );
+
+    // S7 & S1 fail closed with GuardrailRefusalError (not raw TypeError) when upstream returns null/non-object
+    const nullUpstreamClient = new NpmClient(inst, {
+      fetchFn: async (input) => {
+        const u = input instanceof URL ? input.toString() : '';
+        if (u.endsWith('/api/tokens')) {
+          return new Response(JSON.stringify({ token: 'tok' }), { status: 200 });
+        }
+        return new Response('null', { status: 200 });
+      },
+    });
+    await expectRefusalAsync(assertNotSelfAccount(nullUpstreamClient, 2), 'S7');
+    await expectRefusalAsync(
+      assertProtectedDomainsClear(nullUpstreamClient, runtime, 'proxy-hosts', 1),
+      'S1'
+    );
 
     // S1 incoming domain & stream target guards (create/update protection)
     expectRefusal(
@@ -274,6 +328,50 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
       'S1'
     );
     fake.streams.delete(99);
+
+    // S1 reverse dependency scan fails closed when matching dependent host/stream has missing/invalid domain_names or forwarding_host
+    fake.proxyHosts.set(88, { id: 88, certificate_id: 77 });
+    await expectRefusalAsync(
+      assertProtectedDependentsClear(client, runtime, 'certificates', 77),
+      'S1'
+    );
+    fake.proxyHosts.delete(88);
+
+    fake.redirectionHosts.set(88, { id: 88, domain_names: 'not-array', certificate_id: 76 });
+    await expectRefusalAsync(
+      assertProtectedDependentsClear(client, runtime, 'certificates', 76),
+      'S1'
+    );
+    fake.redirectionHosts.delete(88);
+
+    fake.streams.set(88, { id: 88, certificate_id: 75 });
+    await expectRefusalAsync(
+      assertProtectedDependentsClear(client, runtime, 'certificates', 75),
+      'S1'
+    );
+    fake.streams.delete(88);
+
+    fake.streams.set(89, { id: 89, forwarding_host: '   ', certificate_id: 74 });
+    await expectRefusalAsync(
+      assertProtectedDependentsClear(client, runtime, 'certificates', 74),
+      'S1'
+    );
+    fake.streams.delete(89);
+
+    // Non-object entry inside host list is ignored safely
+    const listWithNullClient = new NpmClient(inst, {
+      fetchFn: async (input) => {
+        const u = input instanceof URL ? input.toString() : '';
+        if (u.endsWith('/api/tokens')) {
+          return new Response(JSON.stringify({ token: 'tok' }), { status: 200 });
+        }
+        const payload = JSON.stringify([null, { id: 1, access_list_id: 99, domain_names: [] }]);
+        return new Response(payload, { status: 200 });
+      },
+    });
+    await expect(
+      assertProtectedDependentsClear(listWithNullClient, runtime, 'access-lists', 50)
+    ).resolves.toBeUndefined();
 
     // Explicit NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE=true overrides S1 without deprecation warning
     const warnings1: string[] = [];

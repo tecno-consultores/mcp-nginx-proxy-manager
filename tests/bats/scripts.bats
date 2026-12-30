@@ -138,7 +138,7 @@ EOF
   [[ "$output" == *"must not be a symlink"* ]]
 }
 
-@test "REQ-039 publicar-mcp.sh fails closed on 0644 .env and .env symlink before sourcing (SEG-01)" {
+@test "REQ-039 publicar-mcp.sh fails closed on 0644 .env and .env symlink before parsing (SEG-01)" {
   register_tmp_dir
   local tmp_repo="${REPLY}"
   printf "NPM_TOKEN=dummy\n" > "${tmp_repo}/.env"
@@ -245,13 +245,22 @@ EOF
   grep -qF "./scripts/qa.sh all" "${REPO_ROOT}/Makefile"
   grep -qF "State.ExitCode" "${REPO_ROOT}/scripts/qa.sh"
   grep -qF "tools/list" "${REPO_ROOT}/scripts/qa.sh"
+  grep -qF -- "--network none" "${REPO_ROOT}/scripts/qa.sh"
+  grep -qF ",nodev,size=64m" "${REPO_ROOT}/scripts/qa.sh"
+  grep -qF ",nodev,size=32m" "${REPO_ROOT}/scripts/qa.sh"
+  ! grep -qF -- '-e "NPM_PASSWORD=' "${REPO_ROOT}/scripts/qa.sh"
+  ! grep -qF -- '-e "MCP_HTTP_TOKEN=' "${REPO_ROOT}/scripts/qa.sh"
+  ! grep -qF -- '-e "SMOKE_TOK=' "${REPO_ROOT}/scripts/qa.sh"
   ! grep -qF "docker run -d --rm" "${REPO_ROOT}/scripts/qa.sh"
 }
 
-@test "REQ-039 auditar-infra.sh rejects extra positional args fail-closed and runs --offline via stub docker" {
+@test "REQ-039 auditar-infra.sh rejects extra positional args with exit 2 and runs --offline via stub docker" {
   run "${REPO_ROOT}/scripts/auditar-infra.sh" --offline extra-arg
-  [ "$status" -ne 0 ]
+  [ "$status" -eq 2 ]
   [[ "$output" == *"Unknown flag"* ]]
+
+  run "${REPO_ROOT}/scripts/auditar-infra.sh" --nonexistent-flag-xyz
+  [ "$status" -eq 2 ]
 
   register_tmp_dir
   local tmp_home="${REPLY}"
@@ -343,4 +352,71 @@ EOF
     "${REPO_ROOT}/scripts/actualizar-grafos-graphify.sh" --force
   [ "$status" -eq 0 ]
   grep -qF -- "--network none" "${tmp_logs}/graph.log"
+}
+
+@test "REQ-039 publicar-mcp.sh parses .env safely without executing metacharacters and pre-validates MCP_GITHUB_TOKEN before publish_npm" {
+  register_tmp_dir
+  local tmp_repo="${REPLY}"
+  register_tmp_dir
+  local tmp_bin="${REPLY}"
+  register_tmp_dir
+  local tmp_logs="${REPLY}"
+  local pwn_marker="${tmp_logs}/pwned-marker"
+
+  mkdir -p "${tmp_repo}/scripts"
+  cat <<'EOF' > "${tmp_repo}/scripts/qa.sh"
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "${tmp_repo}/scripts/qa.sh"
+
+  cat <<'EOF' > "${tmp_bin}/docker"
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_ARGV_LOG}"
+printf 'NODE_AUTH_TOKEN=%s MCP_GITHUB_TOKEN=%s\n' "${NODE_AUTH_TOKEN:-}" "${MCP_GITHUB_TOKEN:-}" >> "${STUB_ENV_LOG}"
+exit 0
+EOF
+  chmod +x "${tmp_bin}/docker"
+
+  cat <<EOF > "${tmp_repo}/.env"
+# Safe parser test
+REPO_ROOT=/nonexistent/hijacked-root
+DRY_RUN=true
+NODE_IMAGE=evil/image:latest
+NPM_TOKEN="\$(touch ${pwn_marker})"
+export MCP_GITHUB_TOKEN='gh-literal-token-value'
+EOF
+  chmod 0600 "${tmp_repo}/.env"
+
+  run env NPM_TOKEN="" MCP_GITHUB_TOKEN="" PATH="${tmp_bin}:${PATH}" \
+    MCP_NPM_REPO_ROOT="${tmp_repo}" \
+    STUB_ARGV_LOG="${tmp_logs}/safe.argv" \
+    STUB_ENV_LOG="${tmp_logs}/safe.env" \
+    "${REPO_ROOT}/scripts/publicar-mcp.sh" --registry
+  [ "$status" -eq 0 ]
+  [ ! -e "${pwn_marker}" ]
+  grep -qF "NODE_AUTH_TOKEN=\$(touch ${pwn_marker})" "${tmp_logs}/safe.env"
+  grep -qF "MCP_GITHUB_TOKEN=gh-literal-token-value" "${tmp_logs}/safe.env"
+  grep -qF -- "--proto '=https'" "${tmp_logs}/safe.argv"
+  grep -qF -- "--tlsv1.2" "${tmp_logs}/safe.argv"
+  grep -qF -- "--max-time 60" "${tmp_logs}/safe.argv"
+
+  rm -f "${tmp_repo}/.env"
+  run env NPM_TOKEN="valid-npm-token" MCP_GITHUB_TOKEN="" PATH="${tmp_bin}:${PATH}" \
+    MCP_NPM_REPO_ROOT="${tmp_repo}" \
+    STUB_ARGV_LOG="${tmp_logs}/preval.argv" \
+    STUB_ENV_LOG="${tmp_logs}/preval.env" \
+    "${REPO_ROOT}/scripts/publicar-mcp.sh" --registry
+  [ "$status" -eq 4 ]
+  [[ "$output" == *"MCP_GITHUB_TOKEN"* ]]
+  [ ! -e "${tmp_logs}/preval.argv" ]
+
+  run env NPM_TOKEN="secret-npm" MCP_GITHUB_TOKEN="secret-gh" PATH="${tmp_bin}:${PATH}" \
+    MCP_NPM_REPO_ROOT="${tmp_repo}" \
+    STUB_ARGV_LOG="${tmp_logs}/dry.argv" \
+    STUB_ENV_LOG="${tmp_logs}/dry.env" \
+    "${REPO_ROOT}/scripts/publicar-mcp.sh" --dry-run --registry --registry-only
+  [ "$status" -eq 0 ]
+  ! grep -qF -- "-e MCP_GITHUB_TOKEN" "${tmp_logs}/dry.argv"
+  ! grep -qF "secret-gh" "${tmp_logs}/dry.argv"
 }

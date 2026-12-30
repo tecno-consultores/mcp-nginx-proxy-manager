@@ -13,6 +13,7 @@ import {
   HttpSlidingWindowRateLimiter,
   type AuditSinkFn,
 } from '../security/httpSecurity.js';
+import { isValidCidrOrIp } from '../security/ipCidr.js';
 import type { JwtSupportedAlg } from '../security/jwtVerifier.js';
 import {
   NPM_TOOLSET_PROFILES,
@@ -175,6 +176,18 @@ function parseHttpAuthFromEnv(env: EnvMap): HttpAuthConfig | undefined {
   return Object.keys(auth).length > 1 ? auth : undefined;
 }
 
+function parseAllowedCidrs(raw: string | undefined): readonly string[] | undefined {
+  const cidrs = parseCsv(raw);
+  if (cidrs === undefined) {
+    return undefined;
+  }
+  const invalid = cidrs.find((entry) => !isValidCidrOrIp(entry));
+  if (invalid !== undefined) {
+    throw new NpmConfigError(`Invalid CIDR or IP in MCP_HTTP_ALLOWED_CIDRS: "${invalid}".`);
+  }
+  return cidrs;
+}
+
 export function loadHttpServerConfigFromEnv(env: EnvMap = process.env): HttpRuntimeEnvConfig {
   return assignDefined<HttpRuntimeEnvConfig>(
     {
@@ -185,7 +198,7 @@ export function loadHttpServerConfigFromEnv(env: EnvMap = process.env): HttpRunt
     [
       ['auth', parseHttpAuthFromEnv(env)],
       ['allowedHosts', parseCsv(getEnv(env, 'MCP_HTTP_ALLOWED_HOSTS'))],
-      ['allowedClientCidrs', parseCsv(getEnv(env, 'MCP_HTTP_ALLOWED_CIDRS'))],
+      ['allowedClientCidrs', parseAllowedCidrs(getEnv(env, 'MCP_HTTP_ALLOWED_CIDRS'))],
       ['auditLogPath', getEnv(env, 'MCP_HTTP_AUDIT_LOG_PATH')],
     ]
   );
@@ -259,13 +272,21 @@ async function startStdio(
   options: StartRuntimeOptions
 ): Promise<RunningMcpRuntime> {
   const created = createNpmMcpServer({ runtime, ...(options.serverDeps ?? {}) });
-  const transport = options.stdioTransport ?? new StdioServerTransport();
-  await created.server.connect(transport);
+  try {
+    const transport = options.stdioTransport ?? new StdioServerTransport();
+    await created.server.connect(transport);
+  } catch (err) {
+    await created.closeClients();
+    throw err;
+  }
   return {
     mode: 'stdio',
     close: async () => {
-      await created.server.close();
-      await created.closeClients();
+      try {
+        await created.server.close();
+      } finally {
+        await created.closeClients();
+      }
     },
   };
 }
@@ -331,6 +352,23 @@ function listenHttpServer(
   });
 }
 
+async function closeOwnedClients(
+  clients: ReadonlyMap<string, NpmClient>,
+  ownsClients: boolean
+): Promise<void> {
+  if (ownsClients) {
+    await Promise.all([...clients.values()].map((c) => c.close()));
+  }
+}
+
+function closeHttpServerAsync(
+  httpServer: ReturnType<typeof createStreamableHttpServer>
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    httpServer.close((err) => (err ? reject(err) : resolve()));
+  });
+}
+
 function createHttpCloseHandler(
   httpServer: ReturnType<typeof createStreamableHttpServer>,
   sharedClients: ReadonlyMap<string, NpmClient>,
@@ -338,12 +376,11 @@ function createHttpCloseHandler(
   auditSink?: AuditSinkFn
 ): () => Promise<void> {
   return async () => {
-    await new Promise<void>((resolve, reject) => {
-      httpServer.close((err) => (err ? reject(err) : resolve()));
-    });
-    await auditSink?.flush?.();
-    if (ownsClients) {
-      await Promise.all([...sharedClients.values()].map((c) => c.close()));
+    try {
+      await closeHttpServerAsync(httpServer);
+    } finally {
+      await auditSink?.flush?.();
+      await closeOwnedClients(sharedClients, ownsClients);
     }
   };
 }
@@ -370,22 +407,27 @@ async function startHttp(
   const httpCfg = loadHttpServerConfigFromEnv(env);
   const validatedAuth = prepareHttpAuthConfig(httpCfg.auth);
   const { clients: sharedClients, ownsClients } = resolveSharedHttpClients(runtime, options);
-  const httpOptions = buildStreamableHttpOptions({
-    runtime,
-    httpCfg,
-    validatedAuth,
-    sharedClients,
-    options,
-  });
-  const httpServer = createStreamableHttpServer(httpOptions);
-  const bindHost = options.hostOverride ?? httpCfg.host;
-  const port = await listenHttpServer(httpServer, bindHost, options.portOverride ?? httpCfg.port);
-  return {
-    mode: 'http',
-    host: bindHost,
-    port,
-    close: createHttpCloseHandler(httpServer, sharedClients, ownsClients, httpOptions.auditSink),
-  };
+  try {
+    const httpOptions = buildStreamableHttpOptions({
+      runtime,
+      httpCfg,
+      validatedAuth,
+      sharedClients,
+      options,
+    });
+    const httpServer = createStreamableHttpServer(httpOptions);
+    const bindHost = options.hostOverride ?? httpCfg.host;
+    const port = await listenHttpServer(httpServer, bindHost, options.portOverride ?? httpCfg.port);
+    return {
+      mode: 'http',
+      host: bindHost,
+      port,
+      close: createHttpCloseHandler(httpServer, sharedClients, ownsClients, httpOptions.auditSink),
+    };
+  } catch (err) {
+    await closeOwnedClients(sharedClients, ownsClients);
+    throw err;
+  }
 }
 
 export async function startMcpRuntime(options: StartRuntimeOptions): Promise<RunningMcpRuntime> {

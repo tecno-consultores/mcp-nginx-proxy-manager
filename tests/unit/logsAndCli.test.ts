@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Tecno Consultores
 
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -136,10 +137,16 @@ describe('REQ-009 & REQ-038: Adaptive Logs (Native v2.17+ REST & Async Streaming
     })) as { lines: string[] };
     expect(defaultChanTail.lines.length).toBeGreaterThan(0);
 
-    // Non-regular file (directory) matching log filename fails closed
+    // Non-regular file (directory) & POSIX FIFO matching log filename fail closed without blocking
     fs.mkdirSync(path.join(dir, 'proxy-host-5_access.log'));
     await expect(
       readLocalProxyHostLogs({ logDir: dir, hostId: 5, channel: 'access' })
+    ).rejects.toThrow(NpmSecurityError);
+    const fifoLog = path.join(dir, 'proxy-host-8_access.log');
+    execFileSync('mkfifo', [fifoLog]);
+    fs.chmodSync(fifoLog, 0o600);
+    await expect(
+      readLocalProxyHostLogs({ logDir: dir, hostId: 8, channel: 'access' })
     ).rejects.toThrow(NpmSecurityError);
 
     // Unsupported legacy query

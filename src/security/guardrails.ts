@@ -88,9 +88,46 @@ export function matchedProtectedDomains(
   return [...new Set(hits)].toSorted((a, b) => a.localeCompare(b));
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function decodeApiPathSafely(raw: string, control: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new GuardrailRefusalError({
+      control,
+      message: `Upstream path "${raw}" contains malformed percent-encoding.`,
+      remedy: 'Use a canonical literal NPM API path without malformed percent-encoding.',
+    });
+  }
+}
+
+function stripQueryAndHash(raw: string): string {
+  return raw.split(/[?#]/, 1)[0]!;
+}
+
+function hasDotPathSegment(collapsed: string): boolean {
+  return collapsed.split('/').some((seg) => seg === '.' || seg === '..');
+}
+
+function normalizeApiPath(apiPath: string, control: string): string {
+  const decoded = decodeApiPathSafely(apiPath.trim(), control);
+  const collapsed = stripQueryAndHash(decoded).replace(/\/+/g, '/');
+  if (hasDotPathSegment(collapsed)) {
+    throw new GuardrailRefusalError({
+      control,
+      message: `Upstream path "${apiPath}" contains forbidden dot-segment path traversal.`,
+      remedy: 'Use a canonical literal NPM API path without "." or ".." segments.',
+    });
+  }
+  return collapsed.toLowerCase();
+}
+
 export function assertNotTokenOracle(apiPath: string): void {
-  const clean = apiPath.trim().toLowerCase();
-  if (clean === '/tokens' || clean.startsWith('/tokens/') || clean.includes('/../')) {
+  const clean = normalizeApiPath(apiPath, 'D13');
+  if (clean === '/tokens' || clean.startsWith('/tokens/')) {
     throw new GuardrailRefusalError({
       control: 'D13',
       message: `Upstream path "${apiPath}" is permanently excluded to prevent credential-testing oracle abuse.`,
@@ -167,8 +204,9 @@ export function assertAdvancedConfigAllowed(
 }
 
 export function isAccountOrSettingsPath(apiPath: string): boolean {
+  const normalized = normalizeApiPath(apiPath, 'S6');
   return ACCOUNT_PATH_PREFIXES.some(
-    (prefix) => apiPath === prefix || apiPath.startsWith(`${prefix}/`)
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`)
   );
 }
 
@@ -193,8 +231,9 @@ export function assertCertExportAllowed(runtime: RuntimeConfig): void {
   }
 }
 
-function extractLiveUserEmail(liveUser: Record<string, unknown>, userId: number): string {
-  const email = typeof liveUser.email === 'string' ? liveUser.email.trim().toLowerCase() : '';
+function extractLiveUserEmail(liveUser: unknown, userId: number): string {
+  const rawEmail = isPlainRecord(liveUser) ? liveUser.email : undefined;
+  const email = typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
   if (email.length === 0) {
     throw new GuardrailRefusalError({
       control: 'S7',
@@ -218,7 +257,7 @@ export async function assertNotSelfAccount(
       remedy: 'Modify the MCP service account directly in the Nginx Proxy Manager web UI.',
     });
   }
-  const liveUser = await client.get<Record<string, unknown>>(`/users/${validated}`);
+  const liveUser = await client.get<unknown>(`/users/${validated}`);
   const liveEmail = extractLiveUserEmail(liveUser, Number(validated));
   if (liveEmail === client.config.email.trim().toLowerCase()) {
     throw new GuardrailRefusalError({
@@ -297,13 +336,29 @@ function assertDomainBearingShape(family: HostFamily, live: Record<string, unkno
   }
 }
 
+function assertLiveHostRecord(
+  raw: unknown,
+  family: HostFamily,
+  hostId: number
+): Record<string, unknown> {
+  if (!isPlainRecord(raw)) {
+    throw new GuardrailRefusalError({
+      control: 'S1',
+      message: `Live /nginx/${family}/${hostId} response is not an object; refusing fail-closed under S1.`,
+      remedy: 'Inspect upstream NPM host state before retrying this mutation.',
+    });
+  }
+  return raw;
+}
+
 export async function assertProtectedDomainsClear(
   client: NpmClient,
   runtime: RuntimeConfig,
   family: HostFamily,
   hostId: number
 ): Promise<Record<string, unknown>> {
-  const live = await client.get<Record<string, unknown>>(`/nginx/${family}/${hostId}`);
+  const raw = await client.get<unknown>(`/nginx/${family}/${hostId}`);
+  const live = assertLiveHostRecord(raw, family, hostId);
   if (isProtectedDomainOverrideActive(runtime)) {
     return live;
   }
@@ -326,35 +381,42 @@ export async function assertProtectedDomainsClear(
   return live;
 }
 
+interface DependentScanContext {
+  readonly family: HostFamily;
+  readonly field: string;
+  readonly targetId: number;
+  readonly protectedDomains: readonly string[];
+}
+
 function matchDependentHostRecord(
   raw: unknown,
   field: string,
   targetId: number
 ): Record<string, unknown> | undefined {
-  if (!raw || typeof raw !== 'object') {
+  if (!isPlainRecord(raw)) {
     return undefined;
   }
-  const host = raw as Record<string, unknown>;
-  return Number(host[field]) === targetId ? host : undefined;
+  return Number(raw[field]) === targetId ? raw : undefined;
 }
 
-function hostProtectedHitsForDep(
-  raw: unknown,
-  field: string,
-  targetId: number,
-  protectedDomains: readonly string[]
-): string[] {
-  const host = matchDependentHostRecord(raw, field, targetId);
+function assertValidDependentHostDomains(
+  host: Record<string, unknown>,
+  family: HostFamily
+): unknown {
+  if (family === 'streams') {
+    return [extractRequiredStreamTarget(host.forwarding_host, '/nginx/streams')];
+  }
+  assertDomainBearingShape(family, host);
+  return host.domain_names;
+}
+
+function hostProtectedHitsForDep(raw: unknown, ctx: DependentScanContext): string[] {
+  const host = matchDependentHostRecord(raw, ctx.field, ctx.targetId);
   if (!host) {
     return [];
   }
-  const domainHits = matchedProtectedDomains(host.domain_names, protectedDomains);
-  if (domainHits.length > 0) {
-    return domainHits;
-  }
-  return typeof host.forwarding_host === 'string'
-    ? matchedProtectedDomains([host.forwarding_host], protectedDomains)
-    : [];
+  const candidates = assertValidDependentHostDomains(host, ctx.family);
+  return matchedProtectedDomains(candidates, ctx.protectedDomains);
 }
 
 function assertHostListArray(hosts: unknown, family: HostFamily): readonly unknown[] {
@@ -371,13 +433,9 @@ function assertHostListArray(hosts: unknown, family: HostFamily): readonly unkno
 
 function findProtectedDependentHits(
   hosts: readonly unknown[],
-  field: string,
-  targetId: number,
-  protectedDomains: readonly string[]
+  ctx: DependentScanContext
 ): string[] {
-  const hits = hosts.flatMap((raw) =>
-    hostProtectedHitsForDep(raw, field, targetId, protectedDomains)
-  );
+  const hits = hosts.flatMap((raw) => hostProtectedHitsForDep(raw, ctx));
   return [...new Set(hits)];
 }
 
@@ -395,7 +453,12 @@ export async function assertProtectedDependentsClear(
   for (const family of families) {
     const rawHosts = await client.get<unknown>(`/nginx/${family}`);
     const hosts = assertHostListArray(rawHosts, family);
-    const hits = findProtectedDependentHits(hosts, field, targetId, client.config.protectedDomains);
+    const hits = findProtectedDependentHits(hosts, {
+      family,
+      field,
+      targetId,
+      protectedDomains: client.config.protectedDomains,
+    });
     if (hits.length > 0) {
       throw new GuardrailRefusalError({
         control: 'S1',

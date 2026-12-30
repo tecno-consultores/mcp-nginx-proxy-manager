@@ -5,7 +5,8 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { NpmConfigError, NpmSecurityError } from '../security/errors.js';
 import { readSecureTextFile } from '../security/fileGuard.js';
-import { validateEmail } from '../security/validators.js';
+import { redactErrorMessage } from '../security/redactor.js';
+import { hasControlCharacters, validateEmail } from '../security/validators.js';
 
 export type ToolsetProfile = 'sre-ro' | 'proxy-ops' | 'tls-ops' | 'full';
 export type ApprovalMode = 'auto' | 'elicitation-required' | 'code-only';
@@ -95,8 +96,14 @@ const FORBIDDEN_CLEARTEXT_KEYS = new Set([
   'secret',
   'totp_secret',
   'cf_access_client_secret',
+  'cf-access-client-secret',
   'token',
   'api_token',
+  'api_key',
+  'apikey',
+  'access_token',
+  'refresh_token',
+  'npm_password',
   'certificate_key',
   'private_key',
   'passphrase',
@@ -182,8 +189,7 @@ function stripIpv6Brackets(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
 }
 
-export function normalizeNpmUrl(raw: string): { readonly baseUrl: string; readonly host: string } {
-  const parsed = parseRawUrl(raw);
+function assertValidNpmUrlParts(parsed: URL): void {
   if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
     throw new NpmConfigError(`NPM URL must use http:// or https://, got "${parsed.protocol}".`);
   }
@@ -192,6 +198,14 @@ export function normalizeNpmUrl(raw: string): { readonly baseUrl: string; readon
       'Embedded credentials in NPM_URL are forbidden; use NPM_EMAIL and NPM_PASSWORD.',
       'CLEARTEXT_SECRET_FORBIDDEN'
     );
+  }
+}
+
+export function normalizeNpmUrl(raw: string): { readonly baseUrl: string; readonly host: string } {
+  const parsed = parseRawUrl(raw);
+  assertValidNpmUrlParts(parsed);
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new NpmConfigError('NPM URL must not contain query parameters or URL fragments.');
   }
   const noSlash = trimTrailingSlashes(parsed.toString());
   const baseUrl = noSlash.endsWith('/api') ? noSlash.slice(0, -4) : noSlash;
@@ -246,13 +260,21 @@ function optionalNonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function lookupOwnEnvString(env: EnvMap, ref: string): string | undefined {
+  if (!Object.hasOwn(env, ref)) {
+    return undefined;
+  }
+  const value: unknown = env[ref];
+  return typeof value === 'string' ? value : undefined;
+}
+
 function readOptionalEnvRef(env: EnvMap, refName: unknown): string | undefined {
   const ref = optionalNonEmptyString(refName);
   if (!ref) {
     return undefined;
   }
-  const val = env[ref];
-  return val && val.length > 0 ? val : undefined;
+  const val = lookupOwnEnvString(env, ref);
+  return val !== undefined && val.trim().length > 0 ? val.trim() : undefined;
 }
 
 function readRequiredEnvRef(env: EnvMap, refName: unknown, field: string): string {
@@ -260,7 +282,7 @@ function readRequiredEnvRef(env: EnvMap, refName: unknown, field: string): strin
   if (!ref) {
     throw new NpmConfigError(`Missing required env reference "${field}".`);
   }
-  const value = env[ref];
+  const value = lookupOwnEnvString(env, ref);
   if (!value) {
     throw new NpmConfigError(`Environment variable "${ref}" (${field}) is not set.`);
   }
@@ -354,31 +376,50 @@ function parseRecordTimeout(raw: unknown, instanceId: string): number {
   return raw;
 }
 
+interface BuiltInstanceResult {
+  readonly instance: NpmInstanceConfig;
+  readonly hasExplicitProtected: boolean;
+}
+
+interface LoadedInstances {
+  readonly instances: Map<string, NpmInstanceConfig>;
+  readonly defaultId: string;
+  readonly hasExplicitProtected: boolean;
+}
+
 function buildInstanceFromRecord(
   id: string,
   raw: Record<string, unknown>,
   env: EnvMap,
   globalProtected: readonly string[]
-): NpmInstanceConfig {
+): BuiltInstanceResult {
   assertNoCleartextFields(raw, `inventory instance "${id}"`);
   const { baseUrl, host } = normalizeNpmUrl(optionalNonEmptyString(raw.url) ?? '');
   const email = validateEmail(optionalNonEmptyString(raw.email) ?? '');
   const password = readRequiredEnvRef(env, raw.password_env, `${id}.password_env`);
+  const instanceProtected = parseStringArray(raw.protected_domains);
   return {
-    id,
-    url: baseUrl,
-    email,
-    password,
-    timeoutMs: parseRecordTimeout(raw.timeout_ms, id),
-    allowWrites: raw.allow_writes === true,
-    protectedDomains: mergeProtectedDomains(
-      host,
-      globalProtected,
-      parseStringArray(raw.protected_domains)
-    ),
-    proxyDefaults: parseProxyDefaults(raw.proxy_defaults, id),
-    ...extractRecordExtras(raw, env),
+    hasExplicitProtected: instanceProtected.length > 0,
+    instance: {
+      id,
+      url: baseUrl,
+      email,
+      password,
+      timeoutMs: parseRecordTimeout(raw.timeout_ms, id),
+      allowWrites: raw.allow_writes === true,
+      protectedDomains: mergeProtectedDomains(host, globalProtected, instanceProtected),
+      proxyDefaults: parseProxyDefaults(raw.proxy_defaults, id),
+      ...extractRecordExtras(raw, env),
+    },
   };
+}
+
+function assertValidInstanceId(id: string): void {
+  if (id.trim().length === 0 || /\s/.test(id) || hasControlCharacters(id)) {
+    throw new NpmConfigError(
+      'Inventory instance ID must be non-empty without whitespace or control characters.'
+    );
+  }
 }
 
 function resolveDefaultInstanceId(
@@ -401,26 +442,45 @@ function parseInstancesMap(
   defaultRequested: string | undefined,
   env: EnvMap,
   globalProtected: readonly string[]
-): { readonly instances: Map<string, NpmInstanceConfig>; readonly defaultId: string } {
+): LoadedInstances {
   const instances = new Map<string, NpmInstanceConfig>();
+  let hasExplicitProtected = globalProtected.length > 0;
   for (const [id, entry] of Object.entries(rawInstances)) {
+    assertValidInstanceId(id);
     if (!isPlainRecord(entry)) {
       throw new NpmConfigError(`Inventory instance "${id}" must be an object.`);
     }
-    instances.set(id, buildInstanceFromRecord(id, entry, env, globalProtected));
+    const built = buildInstanceFromRecord(id, entry, env, globalProtected);
+    instances.set(id, built.instance);
+    hasExplicitProtected = hasExplicitProtected || built.hasExplicitProtected;
   }
-  return { instances, defaultId: resolveDefaultInstanceId(instances, defaultRequested) };
+  return {
+    instances,
+    defaultId: resolveDefaultInstanceId(instances, defaultRequested),
+    hasExplicitProtected,
+  };
+}
+
+function parseYamlObject(rawText: string, filePath: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(rawText);
+  } catch (err) {
+    const detail = redactErrorMessage(String(err));
+    throw new NpmConfigError(`Failed to parse inventory YAML "${filePath}": ${detail}`);
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new NpmConfigError('Inventory file must be a YAML/JSON object.');
+  }
+  return parsed;
 }
 
 function loadFleetInventory(
   inventoryFile: string,
   env: EnvMap,
   globalProtected: readonly string[]
-): { readonly instances: Map<string, NpmInstanceConfig>; readonly defaultId: string } {
-  const parsed: unknown = parseYaml(readSecureTextFile(inventoryFile));
-  if (!isPlainRecord(parsed)) {
-    throw new NpmConfigError('Inventory file must be a YAML/JSON object.');
-  }
+): LoadedInstances {
+  const parsed = parseYamlObject(readSecureTextFile(inventoryFile), inventoryFile);
   assertNoCleartextFields(parsed, 'inventory root');
   if (!isPlainRecord(parsed.instances)) {
     throw new NpmConfigError('Inventory file must define an "instances" mapping.');
@@ -444,10 +504,7 @@ function extractSingleEnvExtras(env: EnvMap): OptionalInstanceExtras {
   });
 }
 
-function loadSingleInstance(
-  env: EnvMap,
-  globalProtected: readonly string[]
-): { readonly instances: Map<string, NpmInstanceConfig>; readonly defaultId: string } {
+function loadSingleInstance(env: EnvMap, globalProtected: readonly string[]): LoadedInstances {
   const { baseUrl, host } = normalizeNpmUrl(env.NPM_URL ?? '');
   const email = validateEmail((env.NPM_EMAIL ?? '').trim());
   const password = env.NPM_PASSWORD ?? '';
@@ -465,7 +522,11 @@ function loadSingleInstance(
     proxyDefaults: { ...DEFAULT_PROXY_DEFAULTS },
     ...extractSingleEnvExtras(env),
   };
-  return { instances: new Map([['default', instance]]), defaultId: 'default' };
+  return {
+    instances: new Map([['default', instance]]),
+    defaultId: 'default',
+    hasExplicitProtected: globalProtected.length > 0,
+  };
 }
 
 function parseProfile(raw: string | undefined): ToolsetProfile {
@@ -544,7 +605,7 @@ export function loadRuntimeConfig(
     allowProtectedDomainOverride: parseProtectedDomainOverride(env, warnFn),
     approvalMode: parseApprovalMode(env.NPM_APPROVAL_MODE),
     offline: parseBoolEnv(env.NPM_OFFLINE, false),
-    protectedDomainsExplicit: globalProtected.length > 0,
+    protectedDomainsExplicit: loaded.hasExplicitProtected,
     ...buildOptionalRuntimePaths(env),
   };
 }

@@ -11,7 +11,11 @@ import { NpmSecurityError, NpmTransportError, NpmValidationError } from '../secu
 import { assertIncomingProtectedDomainsClear, assertWriteGates } from '../security/guardrails.js';
 import { isLinkLocalOrMetadataIp } from '../security/ipCidr.js';
 import { redactErrorMessage, redactOutbound } from '../security/redactor.js';
-import type { DnsLookupAllFn } from '../security/ssrfGuard.js';
+import {
+  createPinnedLookup,
+  type DnsAddressRecord,
+  type DnsLookupAllFn,
+} from '../security/ssrfGuard.js';
 import {
   validateDomainNames,
   validateForwardScheme,
@@ -222,12 +226,61 @@ function collectExpiringSummaries(
     .map((e) => e.summary);
 }
 
+export interface DefaultTlsProbeOptions {
+  readonly timeoutMs?: number | undefined;
+  readonly pinnedRecords?: readonly DnsAddressRecord[] | undefined;
+}
+
+function optionalPinnedLookup(records: readonly DnsAddressRecord[] | undefined): {
+  readonly lookup?: net.LookupFunction;
+} {
+  return records && records.length > 0 ? { lookup: createPinnedLookup(records) } : {};
+}
+
+function resolveTlsProbeOpts(timeoutOrOpts: number | DefaultTlsProbeOptions): {
+  readonly timeoutMs: number;
+  readonly lookup?: net.LookupFunction;
+} {
+  if (typeof timeoutOrOpts === 'number') {
+    return { timeoutMs: timeoutOrOpts };
+  }
+  return {
+    timeoutMs: timeoutOrOpts.timeoutMs ?? 5000,
+    ...optionalPinnedLookup(timeoutOrOpts.pinnedRecords),
+  };
+}
+
+function buildTlsConnectOptions(opts: {
+  readonly targetHost: string;
+  readonly sniDomain: string;
+  readonly port: number;
+  readonly timeoutMs: number;
+  readonly lookup?: net.LookupFunction;
+}): tls.ConnectionOptions {
+  return {
+    host: opts.targetHost,
+    port: opts.port,
+    servername: opts.sniDomain,
+    rejectUnauthorized: true,
+    timeout: opts.timeoutMs,
+    ...(opts.lookup ? { lookup: opts.lookup } : {}),
+  };
+}
+
 export async function defaultTlsProbe(
   targetHost: string,
   sniDomain: string,
   port: number,
-  timeoutMs = 5000
+  timeoutOrOpts: number | DefaultTlsProbeOptions = 5000
 ): Promise<TlsProbeResult> {
+  const { timeoutMs, lookup } = resolveTlsProbeOpts(timeoutOrOpts);
+  const connectOpts = buildTlsConnectOptions({
+    targetHost,
+    sniDomain,
+    port,
+    timeoutMs,
+    ...(lookup ? { lookup } : {}),
+  });
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result: TlsProbeResult): void => {
@@ -237,23 +290,14 @@ export async function defaultTlsProbe(
         resolve(result);
       }
     };
-    const socket = tls.connect(
-      {
-        host: targetHost,
-        port,
-        servername: sniDomain,
-        rejectUnauthorized: true,
-        timeout: timeoutMs,
-      },
-      () => {
-        const cert = socket.getPeerCertificate();
-        socket.end();
-        finish({
-          authorized: socket.authorized,
-          ...(cert.valid_to ? { validTo: cert.valid_to } : {}),
-        });
-      }
-    );
+    const socket = tls.connect(connectOpts, () => {
+      const cert = socket.getPeerCertificate();
+      socket.end();
+      finish({
+        authorized: socket.authorized,
+        ...(cert.valid_to ? { validTo: cert.valid_to } : {}),
+      });
+    });
     const onTimeout = (): void => {
       socket.destroy();
       finish({ authorized: false, error: `TLS probe timed out after ${timeoutMs}ms` });
@@ -262,7 +306,11 @@ export async function defaultTlsProbe(
     timer.unref();
     socket.setTimeout(timeoutMs);
     socket.on('timeout', onTimeout);
+    socket.once('close', () => {
+      finish({ authorized: false, error: 'TLS connection closed before handshake' });
+    });
     socket.on('error', (err: Error) => {
+      socket.destroy();
       finish({ authorized: false, error: redactErrorMessage(err.message) });
     });
   });
@@ -294,18 +342,26 @@ function hasUnsafeProbeRecords(records: readonly { readonly address: string }[])
   return records.length === 0 || records.some((r) => isLinkLocalOrMetadataIp(r.address));
 }
 
+function assertIpLiteralNotMetadata(
+  probeHost: string,
+  family: number
+): readonly DnsAddressRecord[] {
+  if (isLinkLocalOrMetadataIp(probeHost)) {
+    throw new NpmSecurityError(
+      `Refusing TLS probe against link-local or cloud metadata IP "${probeHost}".`,
+      'TLS_PROBE_BLOCKED'
+    );
+  }
+  return [{ address: probeHost, family }];
+}
+
 async function assertProbeHostNotMetadata(
   probeHost: string,
   lookupFn?: DnsLookupAllFn
-): Promise<void> {
-  if (net.isIP(probeHost) !== 0) {
-    if (isLinkLocalOrMetadataIp(probeHost)) {
-      throw new NpmSecurityError(
-        `Refusing TLS probe against link-local or cloud metadata IP "${probeHost}".`,
-        'TLS_PROBE_BLOCKED'
-      );
-    }
-    return;
+): Promise<readonly DnsAddressRecord[]> {
+  const ipFamily = net.isIP(probeHost);
+  if (ipFamily !== 0) {
+    return assertIpLiteralNotMetadata(probeHost, ipFamily);
   }
   const resolver = lookupFn ?? ((h: string) => dns.promises.lookup(h, { all: true }));
   const records = await resolver(probeHost);
@@ -315,6 +371,7 @@ async function assertProbeHostNotMetadata(
       'TLS_PROBE_BLOCKED'
     );
   }
+  return records;
 }
 
 function resolveCertConfiguredExpiry(
@@ -353,9 +410,9 @@ export async function verifyTlsDeployment(
   }
 ): Promise<Record<string, unknown>> {
   const port = assertConcreteTlsInputs(options);
-  if (shouldCheckMetadataHost(options)) {
-    await assertProbeHostNotMetadata(options.probeHost, options.dnsLookupFn);
-  }
+  const pinnedRecords = shouldCheckMetadataHost(options)
+    ? await assertProbeHostNotMetadata(options.probeHost, options.dnsLookupFn)
+    : undefined;
   const cert = await client.get<Record<string, unknown>>(
     `/nginx/certificates/${options.certificateId}`
   );
@@ -363,12 +420,12 @@ export async function verifyTlsDeployment(
   if (check.earlyReturn) {
     return check.earlyReturn;
   }
-  const probe = await (options.probeFn ?? defaultTlsProbe)(
-    options.probeHost,
-    options.domain,
-    port,
-    options.timeoutMs
-  );
+  const probe = options.probeFn
+    ? await options.probeFn(options.probeHost, options.domain, port, options.timeoutMs)
+    : await defaultTlsProbe(options.probeHost, options.domain, port, {
+        timeoutMs: options.timeoutMs,
+        pinnedRecords,
+      });
   return evaluateProbeOutcome(check.expiryMs!, probe);
 }
 
@@ -532,16 +589,28 @@ async function requestCertStep(
   }
 }
 
+function isPositiveCertId(id: unknown): id is number {
+  return typeof id === 'number' && Number.isInteger(id) && id > 0;
+}
+
 async function createProxyHostStep(
   client: NpmClient,
   cert: Record<string, unknown>,
   input: CreateProxyWithLeInput
 ): Promise<Record<string, unknown>> {
-  const certId = typeof cert.id === 'number' ? cert.id : 0;
+  if (!isPositiveCertId(cert.id)) {
+    return {
+      ok: false,
+      failed_step: 'create_proxy_host',
+      error: 'Certificate creation returned no valid positive id',
+      created_certificate: cert,
+      created_proxy_host: null,
+    };
+  }
   try {
     const host = await client.post<Record<string, unknown>>(
       '/nginx/proxy-hosts',
-      buildOneShotProxyPayload(client, input, certId)
+      buildOneShotProxyPayload(client, input, cert.id)
     );
     return { ok: true, certificate: cert, proxy_host: host };
   } catch (err) {

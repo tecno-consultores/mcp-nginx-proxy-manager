@@ -13,7 +13,7 @@ fi
 
 if [ "$#" -gt 1 ]; then
   echo "ERROR: Unknown flag: $2" >&2
-  exit 1
+  exit 2
 fi
 
 OFFLINE=false
@@ -29,7 +29,7 @@ case "${1:-}" in
     ;;
   *)
     echo "ERROR: Unknown flag: $1" >&2
-    exit 1
+    exit 2
     ;;
 esac
 
@@ -53,7 +53,7 @@ docker run --rm --restart=no --network none \
   -v "${REPO_ROOT}:/app:ro" -w /app \
   "${TRIVY_IMAGE}" fs --scanners misconfig,secret --severity HIGH,CRITICAL --exit-code 1 \
   --skip-files .env,.env.local,.env.deploy \
-  --skip-dirs node_modules,dist,coverage,.stryker-tmp,.git,reports,.agents/.cache \
+  --skip-dirs node_modules,dist,coverage,.stryker-tmp,.git,reports,.agents/.cache,graphify-out \
   /app
 
 if [ "${OFFLINE}" = false ]; then
@@ -66,7 +66,7 @@ if [ "${OFFLINE}" = false ]; then
     -v "${REPO_ROOT}:/app:ro" -w /app \
     "${TRIVY_IMAGE}" fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
     --skip-files .env,.env.local,.env.deploy \
-    --skip-dirs node_modules,dist,coverage,.stryker-tmp,.git,reports,.agents/.cache \
+    --skip-dirs node_modules,dist,coverage,.stryker-tmp,.git,reports,.agents/.cache,graphify-out \
     /app
 fi
 

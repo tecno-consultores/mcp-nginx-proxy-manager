@@ -347,6 +347,34 @@ describe("REQ-015 & REQ-037: SRE Diagnostics, Metadata Probe Guard & One-Shot Le
     });
     expect(certApiFail.ok).toBe(false);
     expect(certApiFail.created_certificate).toBeNull();
+
+    // Missing or non-positive certificate id fails closed before creating an unattached proxy host
+    for (const badCertBody of [{ provider: 'letsencrypt' }, { id: 0 }, { id: -5 }]) {
+      let proxyPostCalled = false;
+      const badCertIdClient = new NpmClient(runtime.instances.get('default')!, {
+        fetchFn: async (input, init) => {
+          const u = input instanceof URL ? input.toString() : '';
+          if (u.endsWith('/api/nginx/certificates') && init?.method === 'POST') {
+            return new Response(JSON.stringify(badCertBody), { status: 201 });
+          }
+          if (u.endsWith('/api/nginx/proxy-hosts') && init?.method === 'POST') {
+            proxyPostCalled = true;
+          }
+          return baseFetch(input, init);
+        },
+      });
+      const badCertRes = await createProxyHostWithLetsEncrypt(badCertIdClient, runtime, {
+        domainNames: ['badcertid.example.com'],
+        forwardScheme: 'http',
+        forwardHost: '10.0.0.50',
+        forwardPort: 3000,
+      });
+      expect(badCertRes.ok).toBe(false);
+      expect(badCertRes.failed_step).toBe('create_proxy_host');
+      expect(badCertRes.error).toBe('Certificate creation returned no valid positive id');
+      expect(badCertRes.created_proxy_host).toBeNull();
+      expect(proxyPostCalled).toBe(false);
+    }
   });
 });
 
@@ -396,13 +424,23 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
           hsts_enabled: false,
           http2_support: false,
           block_exploits: false,
+          advanced_config: '',
+          locations: [
+            null,
+            { path: '/clean', advanced_config: '   ' },
+            { path: '/custom', advanced_config: 'proxy_set_header X-Custom 1;' },
+          ],
         },
         { id: 3, enabled: false },
       ],
       redirectionHosts: [
         { id: 1, enabled: true, certificate_id: 1, ssl_forced: false, block_exploits: false },
       ],
-      deadHosts: [{ id: 1, enabled: true, certificate_id: 0 }],
+      deadHosts: [
+        { id: 1, enabled: true, certificate_id: 0 },
+        { id: 2, enabled: true, certificate_id: -1 },
+        { id: 3, enabled: true, certificate_id: '0' },
+      ],
       streams: [{ id: 1, enabled: true, certificate_id: 0 }],
       certificates: [
         { id: 1, expires_on: '2026-01-01T00:00:00.000Z' },
@@ -412,16 +450,40 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
         { id: 1, items: [], clients: [], pass_auth: true },
         { id: 2, items: [{ username: 'u' }], clients: [{ address: 'all', directive: 'allow' }] },
         { id: 3, items: [], clients: [{ address: '0.0.0.0/0', directive: 'allow' }] },
+        { id: 4, items: [], clients: [{ address: '::0/0', directive: 'allow' }] },
+        {
+          id: 5,
+          items: [],
+          clients: [{ address: '0:0:0:0:0:0:0:0/0', directive: 'allow' }],
+        },
+        { id: 6, items: [], clients: [{ address: '10.0.0.0/0', directive: 'allow' }] },
+        {
+          id: 7,
+          items: [],
+          clients: [
+            null,
+            { address: '0.0.0.0/0', directive: 'deny' },
+            { address: '10.0.0.0/8', directive: 'allow' },
+            { address: 'not-an-ip/0', directive: 'allow' },
+            { address: '192.168.1.1', directive: 'allow' },
+          ],
+        },
       ],
       settings: [{ id: 'default-site', value: 'congratulations' }],
       nowMs: Date.parse('2026-12-22T00:00:00.000Z'),
     });
     expect(degraded.totalChecks).toBe(21);
     expect(degraded.summary.CRITICAL).toBe(1);
+    const sec006 = degraded.results.find((c) => c.id === 'NPM-SEC-006');
+    expect(sec006?.status).toBe('FAIL');
+    expect(sec006?.affectedIds).toEqual([1, 2]);
+    const sec020 = degraded.results.find((c) => c.id === 'NPM-SEC-020');
+    expect(sec020?.status).toBe('FAIL');
+    expect(sec020?.affectedIds).toEqual([1, 2, 3]);
     const sec021 = degraded.results.find((c) => c.id === 'NPM-SEC-021');
     expect(sec021?.status).toBe('FAIL');
     expect(sec021?.severity).toBe('HIGH');
-    expect(sec021?.affectedIds).toEqual([2, 3]);
+    expect(sec021?.affectedIds).toEqual([2, 3, 4, 5, 6]);
     expect(degraded.failedChecks).toBeGreaterThanOrEqual(16);
 
     const sarif = buildSarif210Report(degraded) as {
@@ -665,6 +727,9 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
     expect(() => diffNpmConfig(basePath, snap1, { ed25519PublicKeyPath: pubPath })).toThrow(
       NpmSecurityError
     );
+    expect(() => diffNpmConfig(basePath, snap1, { signatureFilePath: sigPath })).toThrow(
+      /requires a configured Ed25519 public key/
+    );
     fs.writeFileSync(sigPath, Buffer.alloc(64).toString('base64'), { mode: 0o600 });
     expect(() =>
       diffNpmConfig(basePath, snap1, { ed25519PublicKeyPath: pubPath, signatureFilePath: sigPath })
@@ -829,6 +894,48 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
         },
         {
           cve: {
+            id: 'CVE-2026-88888',
+            descriptions: [{ lang: 'en', value: 'Foreign Node.js CPE must be ignored' }],
+            configurations: [
+              {
+                nodes: [
+                  {
+                    cpeMatch: [
+                      {
+                        vulnerable: true,
+                        criteria: 'cpe:2.3:a:nodejs:node.js:*:*:*:*:*:*:*:*',
+                        versionEndExcluding: '99.0.0',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          cve: {
+            id: 'CVE-2026-88889',
+            descriptions: [{ lang: 'en', value: 'Hyphenated NPM CPE matches' }],
+            configurations: [
+              {
+                nodes: [
+                  {
+                    cpeMatch: [
+                      {
+                        vulnerable: true,
+                        criteria: 'cpe:2.3:a:nginxproxymanager:nginx-proxy-manager:*:*:*:*:*:*:*:*',
+                        versionEndExcluding: '2.12.0',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          cve: {
             id: 'CVE-2024-46256', // duplicate with offline catalog
             descriptions: [],
           },
@@ -853,8 +960,10 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
     expect(inc?.severity).toBe('HIGH');
     expect(inc?.fixedVersion).toBe('>2.11.3');
     expect(onlineOld.matches.find((m) => m.cveId === 'CVE-2026-66666')?.severity).toBe('LOW');
+    expect(onlineOld.matches.map((m) => m.cveId)).not.toContain('CVE-2026-88888');
+    expect(onlineOld.matches.map((m) => m.cveId)).toContain('CVE-2026-88889');
 
-    // Detected 2.17.1 does NOT false-positive on CPE ranges fixed in <2.12.0 or <=2.11.3, Rejected, exact CPE 2.10.4, or all-vulnerable:false!
+    // Detected 2.17.1 does NOT false-positive on CPE ranges fixed in <2.12.0 or <=2.11.3, Rejected, exact CPE 2.10.4, foreign CPE, or all-vulnerable:false!
     const onlinePatched = await checkNpmCves('2.17.1', {
       offlineMode: false,
       queryNvd: true,
@@ -867,6 +976,8 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
     expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-33333');
     expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-22222');
     expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-11111');
+    expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-88888');
+    expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-88889');
     expect(onlinePatched.matches.map((m) => m.cveId)).toContain('CVE-2026-66666');
 
     // Boundary checks for versionStartExcluding (2.10.0 excluded, 2.10.4 matches exact CPE & range) & prerelease 2.11.4-rc.1

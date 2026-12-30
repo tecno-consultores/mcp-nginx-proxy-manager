@@ -153,5 +153,27 @@ describe('REQ-014 & REQ-019: Tool Profiles, Glob Filtering, Client Collection Fi
     expect(nonErr.structuredContent.summary).toBe('raw string error');
     expect(nonErr.structuredContent.data).toEqual({ error: 'raw string error' });
     expect(nonErr.structuredContent.warnings).toEqual([]);
+
+    // R2-PB-07: Empty Error('') / AggregateError([], '') / blank strings never fail Zod min(1)
+    const emptyErr = buildExceptionToolResult('npm_test', new Error(''));
+    expect(emptyErr.isError).toBe(true);
+    expect(emptyErr.structuredContent.summary).toBe('Error');
+    expect(emptyErr.structuredContent.data).toEqual({ error: 'Error' });
+
+    const aggErr = buildExceptionToolResult('npm_test', new AggregateError([], ''));
+    expect(aggErr.isError).toBe(true);
+    expect(aggErr.structuredContent.summary).toBe('AggregateError');
+    expect(aggErr.structuredContent.data).toEqual({ error: 'AggregateError' });
+
+    const namelessErr = buildExceptionToolResult(
+      'npm_test',
+      Object.assign(new Error('   '), { name: '' })
+    );
+    expect(namelessErr.isError).toBe(true);
+    expect(namelessErr.structuredContent.summary).toBe('Unexpected error');
+
+    const emptyStr = buildExceptionToolResult('npm_test', '');
+    expect(emptyStr.isError).toBe(true);
+    expect(emptyStr.structuredContent.summary).toBe('Unexpected error');
   });
 });

@@ -37,13 +37,13 @@
 
 | REQ-ID | Priority | Status | Implementation | Verification Test | Notes |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| REQ-001 | MUST | PASS | `src/config/inventory.ts:L412` | `tests/unit/inventory.test.ts:L32` | Single + multi-instance YAML 0600, HTTP & HTTPS permitted |
-| REQ-002 | MUST | PASS | `src/security/fileGuard.ts:L48` | `tests/unit/fileGuard.test.ts:L34` | POSIX `0600`, anti-symlink, anti-cleartext secret fields |
-| REQ-003 | MUST | PASS | `src/security/validators.ts:L113` | `tests/unit/validators.test.ts:L21` | DNS/wildcard, IP/CIDR, port, redirect, location, setting_id |
-| REQ-004 | MUST | PASS | `src/security/redactor.ts:L91` | `tests/security/redactor.test.ts:L12` | Recursive non-mutating fail-closed exact-key + PEM/Bearer redactor |
-| REQ-005 | MUST | PASS | `src/client/npmClient.ts:L167` | `tests/unit/npmClient.test.ts:L46` | Single-flight JWT, 401 retry, RFC 6238 TOTP, CF Access, CA/TOFU |
-| REQ-006 | MUST | PASS | `src/client/circuitBreaker.ts:L14` | `tests/unit/npmClient.test.ts:L198` | Per-instance `CLOSED -> OPEN -> HALF_OPEN` circuit breaker |
-| REQ-007 | MUST | PASS | `src/client/versionCompat.ts:L159` | `tests/unit/npmClient.test.ts:L232` | Version detection `<2.13`/`>=2.17`, LE adapter, PUT merge mutex |
-| REQ-008 | MUST | PASS | `src/security/ssrfGuard.ts:L267` | `tests/security/ssrfGuard.test.ts:L88` | External HTTPS-only SSRF/DNS guard + `NPM_OFFLINE=true` |
-| REQ-009 | MUST | PASS | `src/logs/nginxLogReader.ts:L220` | `tests/unit/logsAndCli.test.ts:L56` | Native `v2.17+` REST logs + bounded `log_dir` fallback `<2.17` |
-| REQ-010 | MUST | PASS | `src/cli.ts:L148` | `tests/unit/logsAndCli.test.ts:L144` | `QA-CLI-TTY-01` anti-hang + cleartext secret CLI flag rejection |
+| REQ-001 | MUST | PASS | `src/config/inventory.ts:L583` | `tests/unit/inventory.test.ts:L32` | Single + multi-instance YAML 0600, HTTP & HTTPS permitted |
+| REQ-002 | MUST | PASS | `src/security/fileGuard.ts:L84` | `tests/unit/fileGuard.test.ts:L31` | POSIX `0600`, `O_NOFOLLOW | O_NONBLOCK`, anti-symlink, anti-cleartext secret fields |
+| REQ-003 | MUST | PASS | `src/security/validators.ts:L266` | `tests/unit/validators.test.ts:L36` | DNS/wildcard, IP/CIDR, `inet_aton` rejection, port, redirect, location, setting_id |
+| REQ-004 | MUST | PASS | `src/security/redactor.ts:L109` | `tests/security/redactor.test.ts:L12` | Recursive non-mutating fail-closed exact-key + PEM/Bearer/Basic redactor |
+| REQ-005 | MUST | PASS | `src/client/npmClient.ts:L309` | `tests/unit/npmClient.test.ts:L75` | Single-flight JWT, 401 retry, RFC 6238 TOTP, CF Access, CA/TOFU |
+| REQ-006 | MUST | PASS | `src/client/circuitBreaker.ts:L14` | `tests/unit/npmClient.test.ts:L485` | Per-instance `CLOSED -> OPEN -> HALF_OPEN` circuit breaker |
+| REQ-007 | MUST | PASS | `src/client/versionCompat.ts:L237` | `tests/unit/npmClient.test.ts:L517` | Version detection `<2.13`/`>=2.17`, LE adapter, PUT merge mutex |
+| REQ-008 | MUST | PASS | `src/security/ssrfGuard.ts:L351` | `tests/security/ssrfGuard.test.ts:L117` | External HTTPS-only SSRF/DNS guard + `NPM_OFFLINE=true` |
+| REQ-009 | MUST | PASS | `src/logs/nginxLogReader.ts:L253` | `tests/unit/logsAndCli.test.ts:L58` | Native `v2.17+` REST logs + async streaming `O_NOFOLLOW` `log_dir` fallback `<2.17` |
+| REQ-010 | MUST | PASS | `src/cli.ts:L269` | `tests/unit/logsAndCli.test.ts:L232` | `QA-CLI-TTY-01` anti-hang + cleartext secret CLI flag rejection |

@@ -248,6 +248,64 @@ function parseTokenJsonSafely(rawText: string): TokenApiResponse {
   throw new NpmAuthError('NPM authentication returned non-JSON response.');
 }
 
+interface TransportRequest {
+  readonly method: string;
+  readonly apiPath: string;
+  readonly options?: NpmRequestOptions;
+  readonly bearerToken?: string;
+}
+
+type RequestOutcome =
+  | { readonly kind: 'retry_auth' }
+  | { readonly kind: 'done'; readonly status: number; readonly ok: boolean; readonly text: string };
+
+type BinaryOutcome =
+  | { readonly kind: 'retry_auth' }
+  | { readonly kind: 'error'; readonly status: number }
+  | { readonly kind: 'ok'; readonly data: Buffer };
+
+type TokenStepOutcome =
+  | { readonly kind: 'error'; readonly status: number }
+  | { readonly kind: 'ok'; readonly text: string };
+
+async function cancelBodyQuietly(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
+
+async function consumeApiTextResponse(
+  response: Response,
+  retryAuth: boolean
+): Promise<RequestOutcome> {
+  if (response.status === 401 && retryAuth) {
+    await cancelBodyQuietly(response);
+    return { kind: 'retry_auth' };
+  }
+  return { kind: 'done', status: response.status, ok: response.ok, text: await response.text() };
+}
+
+async function consumeBinaryResponse(
+  response: Response,
+  retryAuth: boolean
+): Promise<BinaryOutcome> {
+  if (response.status === 401 && retryAuth) {
+    await cancelBodyQuietly(response);
+    return { kind: 'retry_auth' };
+  }
+  if (!response.ok) {
+    await cancelBodyQuietly(response);
+    return { kind: 'error', status: response.status };
+  }
+  return { kind: 'ok', data: Buffer.from(await response.arrayBuffer()) };
+}
+
+async function consumeTokenResponse(response: Response): Promise<TokenStepOutcome> {
+  if (!response.ok) {
+    await cancelBodyQuietly(response);
+    return { kind: 'error', status: response.status };
+  }
+  return { kind: 'ok', text: await response.text() };
+}
+
 export class NpmClient {
   readonly config: NpmInstanceConfig;
   readonly circuitBreaker: InstanceCircuitBreaker;
@@ -285,9 +343,11 @@ export class NpmClient {
     }
   }
 
-  invalidateToken(): void {
-    this.token = undefined;
-    this.tokenExpiresAt = 0;
+  invalidateToken(failedToken?: string): void {
+    if (!failedToken || this.token === failedToken) {
+      this.token = undefined;
+      this.tokenExpiresAt = 0;
+    }
   }
 
   async get<T = unknown>(apiPath: string, query?: QueryParams): Promise<T> {
@@ -297,18 +357,21 @@ export class NpmClient {
   async getBinary(apiPath: string, retryAuth = true): Promise<Buffer> {
     this.circuitBreaker.assertCanRequest(this.config.id);
     const token = await this.ensureToken();
-    const response = await this.sendRaw('GET', apiPath, {}, token);
-    if (response.status === 401 && retryAuth) {
-      this.invalidateToken();
+    const outcome = await this.sendAndConsume(
+      { method: 'GET', apiPath, bearerToken: token },
+      (res) => consumeBinaryResponse(res, retryAuth)
+    );
+    if (outcome.kind === 'retry_auth') {
+      this.invalidateToken(token);
       return this.getBinary(apiPath, false);
     }
-    if (!response.ok) {
+    if (outcome.kind === 'error') {
       throw new NpmApiError(
-        `NPM API GET ${apiPath} failed with HTTP ${response.status}`,
-        response.status
+        `NPM API GET ${apiPath} failed with HTTP ${outcome.status}`,
+        outcome.status
       );
     }
-    return Buffer.from(await response.arrayBuffer());
+    return outcome.data;
   }
 
   async post<T = unknown>(apiPath: string, body?: unknown): Promise<T> {
@@ -354,12 +417,15 @@ export class NpmClient {
   ): Promise<T> {
     this.circuitBreaker.assertCanRequest(this.config.id);
     const token = await this.ensureToken();
-    const response = await this.sendRaw(method, apiPath, options, token);
-    if (response.status === 401 && retryAuth) {
-      this.invalidateToken();
+    const outcome = await this.sendAndConsume(
+      { method, apiPath, options, bearerToken: token },
+      (res) => consumeApiTextResponse(res, retryAuth)
+    );
+    if (outcome.kind === 'retry_auth') {
+      this.invalidateToken(token);
       return this.request<T>(method, apiPath, options, false);
     }
-    return this.handleApiResponse<T>(method, apiPath, response);
+    return this.handleApiResponse<T>(method, apiPath, outcome);
   }
 
   private async ensureToken(): Promise<string> {
@@ -411,23 +477,24 @@ export class NpmClient {
   }
 
   private async postTokenStep(tokenPath: string, payload: unknown): Promise<TokenApiResponse> {
-    const response = await this.sendRaw('POST', tokenPath, { body: payload });
-    if (AUTH_ERROR_STATUSES.has(response.status)) {
-      throw new NpmAuthError('Authentication against Nginx Proxy Manager failed.', response.status);
+    const outcome = await this.sendAndConsume(
+      { method: 'POST', apiPath: tokenPath, options: { body: payload } },
+      consumeTokenResponse
+    );
+    if (outcome.kind === 'error') {
+      const msg = AUTH_ERROR_STATUSES.has(outcome.status)
+        ? 'Authentication against Nginx Proxy Manager failed.'
+        : `NPM login failed with HTTP ${outcome.status}.`;
+      throw new NpmAuthError(msg, outcome.status);
     }
-    if (!response.ok) {
-      throw new NpmAuthError(`NPM login failed with HTTP ${response.status}.`, response.status);
-    }
-    return parseTokenJsonSafely(await response.text());
+    return parseTokenJsonSafely(outcome.text);
   }
 
-  private async sendRaw(
+  private buildFetchInit(
     method: string,
-    apiPath: string,
     options: NpmRequestOptions,
     bearerToken?: string
-  ): Promise<Response> {
-    const url = buildRequestUrl(this.config.url, apiPath, options.query);
+  ): RequestInit {
     const headers = buildBaseHeaders(this.config);
     if (bearerToken) {
       headers.Authorization = `Bearer ${bearerToken}`;
@@ -436,13 +503,23 @@ export class NpmClient {
     if (hasBody) {
       headers['Content-Type'] = 'application/json';
     }
-    return this.executeFetch(url, {
+    return {
       method,
       headers,
       redirect: 'manual',
       signal: AbortSignal.timeout(this.config.timeoutMs),
       ...(hasBody ? { body: JSON.stringify(options.body) } : {}),
-    });
+    };
+  }
+
+  private async sendAndConsume<T>(
+    req: TransportRequest,
+    consume: (response: Response) => Promise<T>
+  ): Promise<T> {
+    const opts = req.options ?? {};
+    const url = buildRequestUrl(this.config.url, req.apiPath, opts.query);
+    const init = this.buildFetchInit(req.method, opts, req.bearerToken);
+    return this.executeTransport(url, init, consume);
   }
 
   private recordResponseOutcome(status: number): void {
@@ -453,14 +530,23 @@ export class NpmClient {
     this.circuitBreaker.recordSuccess();
   }
 
-  private async executeFetch(url: URL, init: RequestInit): Promise<Response> {
+  private async executeTransport<T>(
+    url: URL,
+    init: RequestInit,
+    consume: (response: Response) => Promise<T>
+  ): Promise<T> {
+    let response: Response | undefined;
     try {
-      const response = this.dispatcher
+      response = this.dispatcher
         ? await performUndiciFetch(url, init, this.dispatcher)
         : await this.fetchFn(url, init);
+      const result = await consume(response);
       this.recordResponseOutcome(response.status);
-      return response;
+      return result;
     } catch (error) {
+      if (response) {
+        await cancelBodyQuietly(response);
+      }
       this.circuitBreaker.recordFailure();
       throw this.wrapTransportError(error);
     }
@@ -484,17 +570,17 @@ export class NpmClient {
     );
   }
 
-  private async handleApiResponse<T>(
+  private handleApiResponse<T>(
     method: string,
     apiPath: string,
-    response: Response
-  ): Promise<T> {
-    const parsed = parseJsonOrText(await response.text());
-    if (!response.ok) {
+    outcome: Extract<RequestOutcome, { readonly kind: 'done' }>
+  ): T {
+    const parsed = parseJsonOrText(outcome.text);
+    if (!outcome.ok) {
       const suffix = extractApiErrorMessage(parsed);
       throw new NpmApiError(
-        `NPM API ${method} ${apiPath} failed with HTTP ${response.status}${suffix}`,
-        response.status
+        `NPM API ${method} ${apiPath} failed with HTTP ${outcome.status}${suffix}`,
+        outcome.status
       );
     }
     return parsed as T;

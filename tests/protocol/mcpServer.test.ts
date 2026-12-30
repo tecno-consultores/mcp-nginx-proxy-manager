@@ -40,6 +40,8 @@ async function connectClient(
     readonly omitOptionalHooks?: boolean;
     readonly customFetch?: typeof fetch;
     readonly elicitationDecision?: 'accept-true' | 'accept-false' | 'decline' | 'cancel' | 'throw';
+    readonly elicitationCapabilities?: Record<string, unknown>;
+    readonly nowMs?: () => number;
   } = {}
 ) {
   const runtime = loadRuntimeConfig({
@@ -57,7 +59,7 @@ async function connectClient(
       : {
           tlsProbeFn: async () => ({ authorized: true, validTo: '2026-12-30T00:00:00.000Z' }),
           cveOptions: { offlineMode: true },
-          nowMs: () => Date.parse('2026-12-22T00:00:00.000Z'),
+          nowMs: extraOpts.nowMs ?? (() => Date.parse('2026-12-22T00:00:00.000Z')),
         }),
     ...(extraOpts.principalHasMutate !== undefined
       ? { principalHasMutate: extraOpts.principalHasMutate }
@@ -68,10 +70,13 @@ async function connectClient(
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await created.server.connect(serverTransport);
-  const client = new Client(
-    { name: 'test-client', version: '1.2.0' },
-    extraOpts.elicitationDecision ? { capabilities: { elicitation: {} } } : undefined
-  );
+  let elicitCaps: { capabilities: { elicitation: Record<string, unknown> } } | undefined;
+  if (extraOpts.elicitationCapabilities) {
+    elicitCaps = { capabilities: { elicitation: extraOpts.elicitationCapabilities } };
+  } else if (extraOpts.elicitationDecision) {
+    elicitCaps = { capabilities: { elicitation: {} } };
+  }
+  const client = new Client({ name: 'test-client', version: '1.2.0' }, elicitCaps);
   if (extraOpts.elicitationDecision) {
     const decision = extraOpts.elicitationDecision;
     client.setRequestHandler(ElicitRequestSchema, async () => {
@@ -348,6 +353,28 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       });
       expect((diffDrifted.structuredContent as any).data.drifted).toBe(true);
 
+      // R2-PB-10: Caller cannot override administrator-pinned NPM_BASELINE_PUBKEY_PATH with another key
+      const attackerKey = crypto.generateKeyPairSync('ed25519');
+      const attackerPubPath = path.join(tmp, 'attacker.pub.pem');
+      fs.writeFileSync(
+        attackerPubPath,
+        attackerKey.publicKey.export({ type: 'spki', format: 'pem' }),
+        { mode: 0o600 }
+      );
+      const overrideAttempt = await client.callTool({
+        name: 'npm_diff_config',
+        arguments: {
+          mode: 'diff',
+          baseline_path: 'golden.json',
+          ed25519_public_key_path: 'attacker.pub.pem',
+          signature_file_path: 'golden.sig',
+        },
+      });
+      expect(overrideAttempt.isError).toBe(true);
+      expect((overrideAttempt.structuredContent as any).summary).toContain(
+        'Cannot override administrator-pinned NPM_BASELINE_PUBKEY_PATH'
+      );
+
       const auditLimited = await client.callTool({
         name: 'npm_list_audit_log',
         arguments: { limit: 1 },
@@ -429,6 +456,37 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       }
     } finally {
       await noAudit.close();
+    }
+
+    // R2-PB-10: Without NPM_BASELINE_PUBKEY_PATH, signature_file_path alone fails closed (PUBKEY_MISSING) while caller-supplied pubkey verifies
+    const noPinDiff = await connectClient(fake, { NPM_OUTPUT_DIR: tmp });
+    try {
+      const sigWithoutKey = await noPinDiff.client.callTool({
+        name: 'npm_diff_config',
+        arguments: {
+          mode: 'diff',
+          baseline_path: 'golden.json',
+          signature_file_path: 'golden.sig',
+        },
+      });
+      expect(sigWithoutKey.isError).toBe(true);
+      expect((sigWithoutKey.structuredContent as any).summary).toContain(
+        'requires a configured Ed25519 public key'
+      );
+
+      const sigWithCallerKey = await noPinDiff.client.callTool({
+        name: 'npm_diff_config',
+        arguments: {
+          mode: 'diff',
+          baseline_path: 'golden.json',
+          ed25519_public_key_path: 'baseline.pub.pem',
+          signature_file_path: 'golden.sig',
+        },
+      });
+      expect((sigWithCallerKey.structuredContent as any).ok).toBe(true);
+      expect((sigWithCallerKey.structuredContent as any).data.signatureVerified).toBe(true);
+    } finally {
+      await noPinDiff.close();
     }
 
     // REQ-031: Missing NPM_OUTPUT_DIR fails closed on local file tools
@@ -590,19 +648,40 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         ).ok
       ).toBe(true);
 
-      // REQ-036: Partial update on existing redirection host #1 preserves preserve_path & certificate_id
+      // REQ-036: True partial update on existing redirection/dead/stream/access-list omitting create-required fields!
       const partialRedir = await client.callTool({
         name: 'npm_upsert_redirection_host',
-        arguments: {
-          id: 1,
-          domain_names: ['old.example.com'],
-          forward_http_code: 302,
-          forward_scheme: 'https',
-          forward_domain_name: 'app.example.com',
-        },
+        arguments: { id: 1, ssl_forced: false },
       });
+      expect((partialRedir.structuredContent as any).ok).toBe(true);
+      expect((partialRedir.structuredContent as any).data.result.domain_names).toEqual([
+        'old.example.com',
+      ]);
       expect((partialRedir.structuredContent as any).data.result.preserve_path).toBe(true);
       expect((partialRedir.structuredContent as any).data.result.certificate_id).toBe(1);
+      expect((partialRedir.structuredContent as any).data.result.ssl_forced).toBe(false);
+
+      const partialDead = await client.callTool({
+        name: 'npm_upsert_dead_host',
+        arguments: { id: 1, ssl_forced: false },
+      });
+      expect((partialDead.structuredContent as any).ok).toBe(true);
+      expect((partialDead.structuredContent as any).data.result.domain_names).toEqual([
+        'dead.example.com',
+      ]);
+      expect((partialDead.structuredContent as any).data.result.ssl_forced).toBe(false);
+
+      // Missing create-required fields when id is omitted fails closed with NpmValidationError
+      for (const [toolName, badArgs] of [
+        ['npm_upsert_redirection_host', { ssl_forced: true }],
+        ['npm_upsert_dead_host', { ssl_forced: true }],
+        ['npm_upsert_stream', { incoming_port: 6380 }],
+        ['npm_upsert_access_list', { pass_auth: false }],
+      ] as const) {
+        const missingCreate = await client.callTool({ name: toolName, arguments: { ...badArgs } });
+        expect(missingCreate.isError).toBe(true);
+        expect((missingCreate.structuredContent as any).summary).toContain('requires field(s)');
+      }
 
       expect(
         (
@@ -630,23 +709,15 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
           ).structuredContent as any
         ).ok
       ).toBe(true);
-      expect(
-        (
-          (
-            await client.callTool({
-              name: 'npm_upsert_stream',
-              arguments: {
-                id: 1,
-                incoming_port: 5433,
-                forwarding_host: '10.0.0.20',
-                forwarding_port: 5432,
-                tcp_forwarding: true,
-                udp_forwarding: false,
-              },
-            })
-          ).structuredContent as any
-        ).data.result.certificate_id
-      ).toBe(1);
+      const partialStream = await client.callTool({
+        name: 'npm_upsert_stream',
+        arguments: { id: 1, udp_forwarding: true },
+      });
+      expect((partialStream.structuredContent as any).ok).toBe(true);
+      expect((partialStream.structuredContent as any).data.result.incoming_port).toBe(5432);
+      expect((partialStream.structuredContent as any).data.result.tcp_forwarding).toBe(true);
+      expect((partialStream.structuredContent as any).data.result.udp_forwarding).toBe(true);
+      expect((partialStream.structuredContent as any).data.result.certificate_id).toBe(1);
       expect(
         (
           (
@@ -663,16 +734,19 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
           ).structuredContent as any
         ).status
       ).toBe('REFUSED');
-      expect(
-        (
-          (
-            await client.callTool({
-              name: 'npm_upsert_access_list',
-              arguments: { name: 'Team', clients: [{ address: '10.0.0.0/8', directive: 'allow' }] },
-            })
-          ).structuredContent as any
-        ).ok
-      ).toBe(true);
+      const createdAl = await client.callTool({
+        name: 'npm_upsert_access_list',
+        arguments: { name: 'Team', clients: [{ address: '10.0.0.0/8', directive: 'allow' }] },
+      });
+      expect((createdAl.structuredContent as any).ok).toBe(true);
+      const createdAlId = (createdAl.structuredContent as any).data.result.id as number;
+      const partialAl = await client.callTool({
+        name: 'npm_upsert_access_list',
+        arguments: { id: createdAlId, pass_auth: true },
+      });
+      expect((partialAl.structuredContent as any).ok).toBe(true);
+      expect((partialAl.structuredContent as any).data.result.name).toBe('Team');
+      expect((partialAl.structuredContent as any).data.result.pass_auth).toBe(true);
 
       expect(
         (
@@ -710,6 +784,13 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
           ).structuredContent as any
         ).ok
       ).toBe(true);
+      // R2-PB-06: Wildcard domains are rejected for HTTP-01 challenge
+      const wildcardHttpTest = await client.callTool({
+        name: 'npm_test_http_challenge',
+        arguments: { domains: ['*.example.com'] },
+      });
+      expect(wildcardHttpTest.isError).toBe(true);
+      expect((wildcardHttpTest.structuredContent as any).summary).toContain('wildcard');
 
       // S8 cert download latched OFF
       const dlRefused = await client.callTool({
@@ -1041,12 +1122,73 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         await noElicitCap.close();
       }
 
-      // REQ-035: Rollback on update, disable & delete (sanitized POST passes strict FakeNpmServer!) + non-recreatable cert delete rollback
+      // URL-only elicitation client (without form capability) fails closed cleanly without crashing elicitInput
+      const urlOnlyElicit = await connectClient(
+        new FakeNpmServer(),
+        {
+          NPM_TOOLSET_PROFILE: 'full',
+          NPM_ALLOW_WRITES: 'true',
+          NPM_APPROVAL_MODE: 'elicitation-required',
+        },
+        { elicitationCapabilities: { url: {} } }
+      );
+      try {
+        const p = await urlOnlyElicit.client.callTool({
+          name: 'npm_plan_destructive_change',
+          arguments: { action: 'disable', resource_path: '/nginx/proxy-hosts', target_id: 1 },
+        });
+        const a = await urlOnlyElicit.client.callTool({
+          name: 'npm_apply_planned_change',
+          arguments: { plan_id: (p.structuredContent as any).data.plan.planId },
+        });
+        expect(a.isError).toBe(true);
+        expect((a.structuredContent as any).summary).toContain(
+          'Approval requirement not satisfied'
+        );
+        expect((a.structuredContent as any).summary).not.toContain(
+          'Client does not support form elicitation'
+        );
+      } finally {
+        await urlOnlyElicit.close();
+      }
+
+      // createPlannerFromOptions wires options.nowMs into default HybridSafeModePlanner
+      let plannerClock = 2_000_000;
+      const clockedSession = await connectClient(
+        new FakeNpmServer(),
+        {
+          NPM_TOOLSET_PROFILE: 'full',
+          NPM_ALLOW_WRITES: 'true',
+          NPM_APPROVAL_MODE: 'code-only',
+        },
+        { nowMs: () => plannerClock }
+      );
+      try {
+        const pClock = await clockedSession.client.callTool({
+          name: 'npm_plan_destructive_change',
+          arguments: { action: 'disable', resource_path: '/nginx/proxy-hosts', target_id: 1 },
+        });
+        const clockPlan = (pClock.structuredContent as any).data.plan;
+        plannerClock += 301_000;
+        const aExpired = await clockedSession.client.callTool({
+          name: 'npm_apply_planned_change',
+          arguments: { plan_id: clockPlan.planId, approval_code: clockPlan.approvalCode },
+        });
+        expect((aExpired.structuredContent as any).status).toBe('REFUSED');
+        expect((aExpired.structuredContent as any).data.control).toBe('PLAN_NOT_FOUND');
+      } finally {
+        await clockedSession.close();
+      }
+
+      // REQ-035 & R2-PB-02: Rollback on update, disable (enabled vs already-disabled), & delete (exists vs 404 recreate vs probe error) + non-recreatable cert
       const rbFake = new FakeNpmServer();
       const baseFetch = rbFake.createFetch();
       let failPutOnce = true;
-      let failDisableOnce = true;
-      let failDeleteHostOnce = true;
+      let failDisableCount = 2;
+      let enableCalls = 0;
+      let deleteHostMode: '500-no-delete' | '500-after-delete' | '500-probe-fail' | 'off' =
+        '500-no-delete';
+      let failProbeGetOnce = false;
       let failDeleteCertOnce = true;
       const rbSession = await connectClient(
         rbFake,
@@ -1054,6 +1196,9 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         {
           customFetch: async (input, init) => {
             const u = input instanceof URL ? input.toString() : '';
+            if (u.endsWith('/api/nginx/proxy-hosts/1/enable') && init?.method === 'POST') {
+              enableCalls += 1;
+            }
             if (u.endsWith('/api/nginx/proxy-hosts/1') && init?.method === 'PUT' && failPutOnce) {
               failPutOnce = false;
               return new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 });
@@ -1061,17 +1206,34 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
             if (
               u.endsWith('/api/nginx/proxy-hosts/1/disable') &&
               init?.method === 'POST' &&
-              failDisableOnce
+              failDisableCount > 0
             ) {
-              failDisableOnce = false;
+              failDisableCount -= 1;
               return new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 });
             }
             if (
               u.endsWith('/api/nginx/proxy-hosts/1') &&
-              init?.method === 'DELETE' &&
-              failDeleteHostOnce
+              (!init?.method || init.method === 'GET') &&
+              failProbeGetOnce
             ) {
-              failDeleteHostOnce = false;
+              failProbeGetOnce = false;
+              return new Response(JSON.stringify({ error: { message: 'probe down' } }), {
+                status: 500,
+              });
+            }
+            if (
+              u.endsWith('/api/nginx/proxy-hosts/1') &&
+              init?.method === 'DELETE' &&
+              deleteHostMode !== 'off'
+            ) {
+              const mode = deleteHostMode;
+              deleteHostMode = 'off';
+              if (mode === '500-after-delete') {
+                rbFake.proxyHosts.delete(1);
+              }
+              if (mode === '500-probe-fail') {
+                failProbeGetOnce = true;
+              }
               return new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 });
             }
             if (
@@ -1080,6 +1242,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
               failDeleteCertOnce
             ) {
               failDeleteCertOnce = false;
+              rbFake.certificates.delete(1);
               return new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 });
             }
             return baseFetch(input, init);
@@ -1097,6 +1260,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         expect((updRb.structuredContent as any).data.applied).toBe(false);
         expect((updRb.structuredContent as any).data.rolledBack).toBe(true);
 
+        // Disable rollback on ENABLED host #1 calls /enable
         const pDis = await rbSession.client.callTool({
           name: 'npm_plan_destructive_change',
           arguments: { action: 'disable', resource_path: '/nginx/proxy-hosts', target_id: 1 },
@@ -1107,10 +1271,60 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
           arguments: { plan_id: disPlan.planId, approval_code: disPlan.approvalCode },
         });
         expect(aDis.isError).toBe(true);
-        expect((aDis.structuredContent as any).ok).toBe(false);
-        expect((aDis.structuredContent as any).status).toBe('ERROR');
         expect((aDis.structuredContent as any).data.rolledBack).toBe(true);
+        expect(enableCalls).toBe(1);
 
+        // R2-PB-02: Disable rollback on ALREADY-DISABLED host #1 skips /enable
+        rbFake.proxyHosts.get(1)!.enabled = false;
+        const pDisAlready = await rbSession.client.callTool({
+          name: 'npm_plan_destructive_change',
+          arguments: { action: 'disable', resource_path: '/nginx/proxy-hosts', target_id: 1 },
+        });
+        const disAlreadyPlan = (pDisAlready.structuredContent as any).data.plan;
+        const aDisAlready = await rbSession.client.callTool({
+          name: 'npm_apply_planned_change',
+          arguments: { plan_id: disAlreadyPlan.planId, approval_code: disAlreadyPlan.approvalCode },
+        });
+        expect(aDisAlready.isError).toBe(true);
+        expect((aDisAlready.structuredContent as any).data.rolledBack).toBe(true);
+        expect(enableCalls).toBe(1);
+        rbFake.proxyHosts.get(1)!.enabled = true;
+
+        // (a) DELETE fails with 500 WITHOUT deleting -> rollback probes GET (200), skips duplicate POST!
+        const sizeBeforeNoDelete = rbFake.proxyHosts.size;
+        const pDelNoDel = await rbSession.client.callTool({
+          name: 'npm_plan_destructive_change',
+          arguments: { action: 'delete', resource_path: '/nginx/proxy-hosts', target_id: 1 },
+        });
+        const delNoDelPlan = (pDelNoDel.structuredContent as any).data.plan;
+        const aDelNoDel = await rbSession.client.callTool({
+          name: 'npm_apply_planned_change',
+          arguments: { plan_id: delNoDelPlan.planId, approval_code: delNoDelPlan.approvalCode },
+        });
+        expect(aDelNoDel.isError).toBe(true);
+        expect((aDelNoDel.structuredContent as any).data.rolledBack).toBe(true);
+        expect(rbFake.proxyHosts.size).toBe(sizeBeforeNoDelete);
+        expect(rbFake.proxyHosts.has(1)).toBe(true);
+
+        // (b) DELETE fails with 500 AND probe GET fails with 500 -> rethrows rollbackError cleanly
+        deleteHostMode = '500-probe-fail';
+        const pDelProbeFail = await rbSession.client.callTool({
+          name: 'npm_plan_destructive_change',
+          arguments: { action: 'delete', resource_path: '/nginx/proxy-hosts', target_id: 1 },
+        });
+        const delProbeFailPlan = (pDelProbeFail.structuredContent as any).data.plan;
+        const aDelProbeFail = await rbSession.client.callTool({
+          name: 'npm_apply_planned_change',
+          arguments: {
+            plan_id: delProbeFailPlan.planId,
+            approval_code: delProbeFailPlan.approvalCode,
+          },
+        });
+        expect(aDelProbeFail.isError).toBe(true);
+        expect((aDelProbeFail.structuredContent as any).data.rolledBack).toBe(false);
+
+        // (c) DELETE actually deletes host #1 then fails -> rollback probes GET (404) & recreates cleanly via POST!
+        deleteHostMode = '500-after-delete';
         const pDel = await rbSession.client.callTool({
           name: 'npm_plan_destructive_change',
           arguments: { action: 'delete', resource_path: '/nginx/proxy-hosts', target_id: 1 },
@@ -1124,8 +1338,10 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         expect((aDel.structuredContent as any).ok).toBe(false);
         expect((aDel.structuredContent as any).status).toBe('ERROR');
         expect((aDel.structuredContent as any).data.rolledBack).toBe(true);
+        expect(rbFake.proxyHosts.size).toBe(sizeBeforeNoDelete);
+        expect(rbFake.proxyHosts.has(1)).toBe(false);
 
-        // Non-recreatable cert rollback surfaces rollbackError cleanly with ok: false, status: 'ERROR'
+        // Non-recreatable cert deleted then failed -> probe GET (404) triggers unsupported rollbackError cleanly
         const pDelCert = await rbSession.client.callTool({
           name: 'npm_plan_destructive_change',
           arguments: { action: 'delete', resource_path: '/nginx/certificates', target_id: 1 },
@@ -1207,6 +1423,14 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       });
       expect((leDenied.structuredContent as any).status).toBe('REFUSED');
       expect((leDenied.structuredContent as any).data.control).toBe('RBAC_MUTATE_DENIED');
+
+      // R2-PB-06: npm_test_http_challenge enforces write/RBAC mutation gates
+      const testHttpDenied = await noMut.client.callTool({
+        name: 'npm_test_http_challenge',
+        arguments: { domains: ['app.example.com'] },
+      });
+      expect((testHttpDenied.structuredContent as any).status).toBe('REFUSED');
+      expect((testHttpDenied.structuredContent as any).data.control).toBe('RBAC_MUTATE_DENIED');
     } finally {
       await noMut.close();
     }
@@ -1338,6 +1562,38 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         arguments: { id: 1, dry_run: true },
       });
       expect((renewDry.structuredContent as any).status).toBe('DRY_RUN');
+
+      // R2-PB-01: Destructive plan & apply refuse unattached protected certs (#3) and malformed certs without domain_names (#4) fail-closed under S1
+      const planUnattachedProtCert = await certSession.client.callTool({
+        name: 'npm_plan_destructive_change',
+        arguments: { action: 'delete', resource_path: '/nginx/certificates', target_id: 3 },
+      });
+      expect((planUnattachedProtCert.structuredContent as any).status).toBe('REFUSED');
+      expect((planUnattachedProtCert.structuredContent as any).data.control).toBe('S1');
+
+      const planMalformedCert = await certSession.client.callTool({
+        name: 'npm_plan_destructive_change',
+        arguments: { action: 'delete', resource_path: '/nginx/certificates', target_id: 4 },
+      });
+      expect((planMalformedCert.structuredContent as any).status).toBe('REFUSED');
+      expect((planMalformedCert.structuredContent as any).data.control).toBe('S1');
+
+      // Apply-time S1 re-check: cert #1 planned safely, then mutated to cover protected domain -> apply refused!
+      const safeCertPlanRes = await certSession.client.callTool({
+        name: 'npm_plan_destructive_change',
+        arguments: { action: 'delete', resource_path: '/nginx/certificates', target_id: 1 },
+      });
+      const safeCertPlan = (safeCertPlanRes.structuredContent as any).data.plan;
+      certFake.certificates.set(1, {
+        ...certFake.certificates.get(1)!,
+        domain_names: ['npm.protected.local'],
+      });
+      const applyMutatedProtCert = await certSession.client.callTool({
+        name: 'npm_apply_planned_change',
+        arguments: { plan_id: safeCertPlan.planId, approval_code: safeCertPlan.approvalCode },
+      });
+      expect((applyMutatedProtCert.structuredContent as any).status).toBe('REFUSED');
+      expect((applyMutatedProtCert.structuredContent as any).data.control).toBe('S1');
     } finally {
       await certSession.close();
     }
@@ -1455,6 +1711,14 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       expect((redirRb.structuredContent as any).ok).toBe(false);
       expect((redirRb.structuredContent as any).status).toBe('ERROR');
       expect((redirRb.structuredContent as any).data.rolledBack).toBe(true);
+
+      // Destructive plan for unattached access-list #2 inspects with expand=items,clients
+      const planAlDel = await opsSession.client.callTool({
+        name: 'npm_plan_destructive_change',
+        arguments: { action: 'delete', resource_path: '/nginx/access-lists', target_id: 2 },
+      });
+      expect((planAlDel.structuredContent as any).ok).toBe(true);
+      expect((planAlDel.structuredContent as any).data.preview.clients).toHaveLength(1);
 
       // finishResourceUpsert rollback on access-lists (fetches ?expand=items,clients & restores them!)
       const alRb = await opsSession.client.callTool({

@@ -276,6 +276,9 @@ describe('REQ-008 & REQ-037: External SSRF Guard, Full IPv6 Blocking, Pinned DNS
     expect(() =>
       assertAllowedDocsUrl('https://nginxproxymanager.com/%25252e%25252e/secret')
     ).toThrow(/Path traversal/);
+    expect(() =>
+      assertAllowedDocsUrl('https://nginxproxymanager.com/%2525252e%2525252e/secret')
+    ).toThrow(/Excessively nested percent-encoding/);
     expect(() => assertAllowedDocsUrl('https://nginxproxymanager.com/%zz')).toThrow(
       /percent-encoding/
     );
@@ -285,11 +288,17 @@ describe('REQ-008 & REQ-037: External SSRF Guard, Full IPv6 Blocking, Pinned DNS
     expect(() => assertAllowedDocsUrl('https://nginxproxymanager.com/%5cfoo')).toThrow(
       /forbidden characters/
     );
+    expect(() =>
+      assertAllowedSitemapUrl('https://nginxproxymanager.com/foo/../sitemap.xml')
+    ).toThrow(/Path traversal/);
     expect(() => assertAllowedSitemapUrl('https://nginxproxymanager.com/other.xml')).toThrow(
       /sitemap\.xml/
     );
     expect(() => assertAllowedSitemapUrl(`${NPM_SITEMAP_URL}?a=1`)).toThrow(/sitemap\.xml/);
     expect(() => assertAllowedSitemapUrl(`${NPM_SITEMAP_URL}#frag`)).toThrow(/sitemap\.xml/);
+    expect(() =>
+      assertAllowedNvdUrl('https://services.nvd.nist.gov/rest/json/other/../cves/2.0')
+    ).toThrow(/Path traversal/);
     expect(() => assertAllowedNvdUrl('https://services.nvd.nist.gov/other')).toThrow(/cves\/2\.0/);
     expect(() => assertAllowedNpmRegistryUrl('https://registry.npmjs.org/other/latest')).toThrow(
       /outside the npm registry allowlist/
@@ -416,6 +425,15 @@ describe('REQ-008 & REQ-037: External SSRF Guard, Full IPv6 Blocking, Pinned DNS
         fetchFn: async () => new Response(null, { status: 302, headers: { Location: '/setup/' } }),
       })
     ).rejects.toThrow(NpmSecurityError);
+
+    await expect(
+      safeExternalFetch(url, {
+        dnsLookupFn: PUBLIC_DNS,
+        allowedRedirectValidator: assertAllowedDocsUrl,
+        fetchFn: async () =>
+          new Response(null, { status: 302, headers: { Location: 'http://[invalid' } }),
+      })
+    ).rejects.toThrow(/Invalid external redirect Location header/);
 
     await expect(
       safeExternalFetch(url, {
