@@ -7,7 +7,12 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { NpmClient } from '../client/npmClient.js';
 import { loadRuntimeConfig, type RuntimeConfig, type ToolsetProfile } from '../config/inventory.js';
 import { NpmConfigError } from '../security/errors.js';
-import { createNdjsonAuditSink, HttpSlidingWindowRateLimiter } from '../security/httpSecurity.js';
+import {
+  createNdjsonAuditSink,
+  formatRedactedErrorLog,
+  HttpSlidingWindowRateLimiter,
+  type AuditSinkFn,
+} from '../security/httpSecurity.js';
 import type { JwtSupportedAlg } from '../security/jwtVerifier.js';
 import {
   NPM_TOOLSET_PROFILES,
@@ -265,11 +270,17 @@ async function startStdio(
   };
 }
 
+function logBootstrapAuditError(err: unknown): void {
+  process.stderr.write(`[mcp-npm-http] audit sink error: ${formatRedactedErrorLog(err)}\n`);
+}
+
 function buildHttpOptionalEntries(
   httpCfg: HttpRuntimeEnvConfig,
   validatedAuth: HttpAuthConfig
 ): Array<[keyof StreamableHttpServerOptions, unknown]> {
-  const auditSink = httpCfg.auditLogPath ? createNdjsonAuditSink(httpCfg.auditLogPath) : undefined;
+  const auditSink = httpCfg.auditLogPath
+    ? createNdjsonAuditSink(httpCfg.auditLogPath, logBootstrapAuditError)
+    : undefined;
   const authServers = validatedAuth.jwtIssuer ? [validatedAuth.jwtIssuer] : undefined;
   return [
     ['allowedHosts', httpCfg.allowedHosts],
@@ -323,12 +334,14 @@ function listenHttpServer(
 function createHttpCloseHandler(
   httpServer: ReturnType<typeof createStreamableHttpServer>,
   sharedClients: ReadonlyMap<string, NpmClient>,
-  ownsClients: boolean
+  ownsClients: boolean,
+  auditSink?: AuditSinkFn
 ): () => Promise<void> {
   return async () => {
     await new Promise<void>((resolve, reject) => {
       httpServer.close((err) => (err ? reject(err) : resolve()));
     });
+    await auditSink?.flush?.();
     if (ownsClients) {
       await Promise.all([...sharedClients.values()].map((c) => c.close()));
     }
@@ -357,16 +370,21 @@ async function startHttp(
   const httpCfg = loadHttpServerConfigFromEnv(env);
   const validatedAuth = prepareHttpAuthConfig(httpCfg.auth);
   const { clients: sharedClients, ownsClients } = resolveSharedHttpClients(runtime, options);
-  const httpServer = createStreamableHttpServer(
-    buildStreamableHttpOptions({ runtime, httpCfg, validatedAuth, sharedClients, options })
-  );
+  const httpOptions = buildStreamableHttpOptions({
+    runtime,
+    httpCfg,
+    validatedAuth,
+    sharedClients,
+    options,
+  });
+  const httpServer = createStreamableHttpServer(httpOptions);
   const bindHost = options.hostOverride ?? httpCfg.host;
   const port = await listenHttpServer(httpServer, bindHost, options.portOverride ?? httpCfg.port);
   return {
     mode: 'http',
     host: bindHost,
     port,
-    close: createHttpCloseHandler(httpServer, sharedClients, ownsClients),
+    close: createHttpCloseHandler(httpServer, sharedClients, ownsClients, httpOptions.auditSink),
   };
 }
 

@@ -571,13 +571,43 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
       baseline: 1,
     });
 
-    // Uppercase expectedSha256 matches case-insensitively; mismatch throws BASELINE_SHA256_MISMATCH
+    // Uppercase expectedSha256 matches case-insensitively; mismatch & empty/whitespace fail closed
     expect(
       diffNpmConfig(basePath, snap1, { expectedSha256: saved.sha256.toUpperCase() }).drifted
     ).toBe(false);
     expect(() => diffNpmConfig(basePath, snap1, { expectedSha256: '00'.repeat(32) })).toThrow(
       /SHA-256/
     );
+    expect(() => diffNpmConfig(basePath, snap1, { expectedSha256: '' })).toThrow(/SHA-256/);
+    expect(() => diffNpmConfig(basePath, snap1, { expectedSha256: '   \n' })).toThrow(/SHA-256/);
+
+    // Truncated empty .sha256 sidecar fails closed
+    const truncBase = path.join(dir, 'truncated-sidecar.json');
+    fs.writeFileSync(truncBase, canonicalizeNpmSnapshot(snap1), { mode: 0o600 });
+    fs.writeFileSync(`${truncBase}.sha256`, '   \n', { mode: 0o600 });
+    expect(() => diffNpmConfig(truncBase, snap1)).toThrow(/SHA-256/);
+
+    // Dangling .sha256 sidecar symlink fails closed with SYMLINK_BLOCKED
+    const danglingBase = path.join(dir, 'dangling-sidecar.json');
+    fs.writeFileSync(danglingBase, canonicalizeNpmSnapshot(snap1), { mode: 0o600 });
+    fs.symlinkSync(path.join(dir, 'nonexistent-sha-target'), `${danglingBase}.sha256`);
+    expect(() => diffNpmConfig(danglingBase, snap1)).toThrow(NpmSecurityError);
+
+    // Prototype keys (toString / constructor) use Object.hasOwn and report removed/added accurately
+    const protoBase = path.join(dir, 'proto-keys.json');
+    saveGoldenSnapshot0600(protoBase, { toString: 'base-val', keep: 1 });
+    const protoDiff = diffNpmConfig(protoBase, { constructor: 'live-val', keep: 1 });
+    expect(protoDiff.drifted).toBe(true);
+    expect(protoDiff.changes.find((c) => c.path === 'toString')).toEqual({
+      path: 'toString',
+      kind: 'removed',
+      baseline: 'base-val',
+    });
+    expect(protoDiff.changes.find((c) => c.path === 'constructor')).toEqual({
+      path: 'constructor',
+      kind: 'added',
+      live: 'live-val',
+    });
 
     // Detached Ed25519 signature verification
     const { publicKey, privateKey } = TEST_ED25519;
@@ -648,6 +678,10 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
     expect(isVersionLessThan('3.0.0', '2.17.0')).toBe(false);
     expect(isVersionLessThan('v2', '2.1.0')).toBe(true);
     expect(isVersionLessThan('', '2.0.0')).toBe(true);
+    // Prerelease suffix parses numeric patch cleanly (2.11.4-rc.1 -> [2, 11, 4], not [2, 11, 0])
+    expect(isVersionLessThan('2.11.4-rc.1', '2.11.4')).toBe(false);
+    expect(isVersionLessThan('2.11.4-rc.1', '2.11.5')).toBe(true);
+    expect(isVersionLessThan('2.11.3', '2.11.4-rc.1')).toBe(true);
 
     const oldReport = await checkNpmCves('2.11.3', { offlineMode: true, queryNvd: true });
     expect(oldReport.nvdQueried).toBe(false);
@@ -723,6 +757,78 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
         },
         {
           cve: {
+            id: 'CVE-2026-44444',
+            vulnStatus: 'Rejected',
+            metrics: { cvssMetricV31: [{ cvssData: { baseSeverity: 'CRITICAL' } }] },
+            descriptions: [{ lang: 'en', value: 'Rejected advisory must be ignored' }],
+            configurations: [
+              { nodes: [{ cpeMatch: [{ vulnerable: true, versionEndExcluding: '9.9.9' }] }] },
+            ],
+          },
+        },
+        {
+          cve: {
+            id: 'CVE-2026-33333',
+            descriptions: [{ lang: 'en', value: 'Exclusive start bound advisory' }],
+            configurations: [
+              {
+                nodes: [
+                  {
+                    cpeMatch: [
+                      {
+                        vulnerable: true,
+                        versionStartExcluding: '2.10.0',
+                        versionEndExcluding: '2.12.0',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          cve: {
+            id: 'CVE-2026-22222',
+            descriptions: [{ lang: 'en', value: 'Exact CPE field 5 version match' }],
+            configurations: [
+              {
+                nodes: [
+                  {
+                    cpeMatch: [
+                      {
+                        vulnerable: true,
+                        criteria: 'cpe:2.3:a:jc21:nginx_proxy_manager:2.10.4:*:*:*:*:*:*:*',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          cve: {
+            id: 'CVE-2026-11111',
+            descriptions: [{ lang: 'en', value: 'All non-vulnerable CPE rows must not match' }],
+            configurations: [
+              {
+                nodes: [
+                  {
+                    cpeMatch: [
+                      {
+                        vulnerable: false,
+                        criteria: 'cpe:2.3:a:jc21:nginx_proxy_manager:*:*:*:*:*:*:*:*',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          cve: {
             id: 'CVE-2024-46256', // duplicate with offline catalog
             descriptions: [],
           },
@@ -748,7 +854,7 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
     expect(inc?.fixedVersion).toBe('>2.11.3');
     expect(onlineOld.matches.find((m) => m.cveId === 'CVE-2026-66666')?.severity).toBe('LOW');
 
-    // Detected 2.17.1 does NOT false-positive on CPE ranges fixed in <2.12.0 or <=2.11.3!
+    // Detected 2.17.1 does NOT false-positive on CPE ranges fixed in <2.12.0 or <=2.11.3, Rejected, exact CPE 2.10.4, or all-vulnerable:false!
     const onlinePatched = await checkNpmCves('2.17.1', {
       offlineMode: false,
       queryNvd: true,
@@ -757,7 +863,42 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
     });
     expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-99999');
     expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-77777');
+    expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-44444');
+    expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-33333');
+    expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-22222');
+    expect(onlinePatched.matches.map((m) => m.cveId)).not.toContain('CVE-2026-11111');
     expect(onlinePatched.matches.map((m) => m.cveId)).toContain('CVE-2026-66666');
+
+    // Boundary checks for versionStartExcluding (2.10.0 excluded, 2.10.4 matches exact CPE & range) & prerelease 2.11.4-rc.1
+    const atExcludedStart = await checkNpmCves('2.10.0', {
+      offlineMode: false,
+      queryNvd: true,
+      dnsLookupFn: PUBLIC_DNS,
+      fetchFn: async () => new Response(nvdBody, { status: 200 }),
+    });
+    expect(atExcludedStart.matches.map((m) => m.cveId)).not.toContain('CVE-2026-33333');
+    expect(atExcludedStart.matches.map((m) => m.cveId)).not.toContain('CVE-2026-22222');
+
+    const atExactCpe = await checkNpmCves('2.10.4', {
+      offlineMode: false,
+      queryNvd: true,
+      dnsLookupFn: PUBLIC_DNS,
+      fetchFn: async () => new Response(nvdBody, { status: 200 }),
+    });
+    expect(atExactCpe.matches.map((m) => m.cveId)).toContain('CVE-2026-33333');
+    expect(atExactCpe.matches.find((m) => m.cveId === 'CVE-2026-22222')?.fixedVersion).toBe(
+      '>2.10.4'
+    );
+
+    const atPrerelease = await checkNpmCves('2.11.4-rc.1', {
+      offlineMode: false,
+      queryNvd: true,
+      dnsLookupFn: PUBLIC_DNS,
+      fetchFn: async () => new Response(nvdBody, { status: 200 }),
+    });
+    expect(isVersionLessThan('2.11.2', '2.11.4-rc.1')).toBe(true);
+    expect(atPrerelease.matches.map((m) => m.cveId)).not.toContain('CVE-2024-46257');
+    expect(atPrerelease.matches.map((m) => m.cveId)).toContain('CVE-2026-33333');
 
     const badJsonReport = await checkNpmCves('2.17.1', {
       offlineMode: false,

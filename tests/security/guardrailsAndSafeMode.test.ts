@@ -85,11 +85,21 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
     expect(
       matchedProtectedDomains(['spare.example.com', 'npm.protected.local'], ['npm.protected.local'])
     ).toEqual(['npm.protected.local']);
+    // Canonical IPv4-mapped & expanded/bracketed IPv6 S1 bypass attempts are blocked
+    expect(matchedProtectedDomains(['::ffff:127.0.0.1'], ['127.0.0.1'])).toEqual(['127.0.0.1']);
+    expect(matchedProtectedDomains(['[::ffff:7f00:1]'], ['127.0.0.1'])).toEqual(['127.0.0.1']);
+    expect(matchedProtectedDomains(['0:0:0:0:0:0:0:1'], ['::1'])).toEqual([
+      '0000:0000:0000:0000:0000:0000:0000:0001',
+    ]);
+    expect(matchedProtectedDomains(['[::1]'], ['::1'])).toEqual([
+      '0000:0000:0000:0000:0000:0000:0000:0001',
+    ]);
   });
 
   it('REQ-011 & REQ-033 enforces D13 /tokens oracle, write gates, npm:audit scope, S6, S8, and advanced_config latch', () => {
     expectRefusal(() => assertNotTokenOracle('/tokens'), 'D13');
     expectRefusal(() => assertNotTokenOracle(' /TOKENS/2fa '), 'D13');
+    expectRefusal(() => assertNotTokenOracle('/nginx/../tokens'), 'D13');
     expect(() => assertNotTokenOracle('/nginx/proxy-hosts')).not.toThrow();
 
     const roRuntime = makeRuntime();
@@ -124,13 +134,17 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
       () => assertAdvancedConfigAllowed(roRuntime, '', [{ advanced_config: 'alias /etc/;' }]),
       'ADVANCED_CONFIG'
     );
+    expect(() =>
+      assertAdvancedConfigAllowed(roRuntime, '   \t\n  ', [{ advanced_config: '  ' }])
+    ).not.toThrow();
     const advRuntime = makeRuntime({ NPM_ALLOW_ADVANCED_CONFIG: 'true' });
     expect(() => assertAdvancedConfigAllowed(advRuntime, 'add_header X-Test 1;')).not.toThrow();
 
-    // S6 path-prefix latch on /users & /settings
+    // S6 path-prefix latch on /users & /settings (non-account paths allowed when S6 off)
     expectRefusal(() => assertAccountMutationAllowed(roRuntime, '/users'), 'S6');
     expectRefusal(() => assertAccountMutationAllowed(roRuntime, '/users/2/2fa'), 'S6');
     expectRefusal(() => assertAccountMutationAllowed(roRuntime, '/settings/default-site'), 'S6');
+    expect(() => assertAccountMutationAllowed(roRuntime, '/nginx/proxy-hosts')).not.toThrow();
     const accRuntime = makeRuntime({ NPM_ALLOW_ACCOUNT_MUTATION: 'true' });
     expect(() => assertAccountMutationAllowed(accRuntime, '/users/2')).not.toThrow();
 
@@ -175,6 +189,15 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
       () => assertStreamTargetClear(runtime, inst, 'npm.protected.local', 'stream'),
       'S1'
     );
+    // S1 stream guard fails closed on missing, non-string, or blank forwarding_host, and blocks IPv4-mapped/IPv6 bypass
+    expectRefusal(() => assertStreamTargetClear(runtime, inst, undefined, 'stream'), 'S1');
+    expectRefusal(() => assertStreamTargetClear(runtime, inst, '   ', 'stream'), 'S1');
+    const ipInst = { ...inst, protectedDomains: ['127.0.0.1', '::1'] };
+    expectRefusal(
+      () => assertStreamTargetClear(runtime, ipInst, '::ffff:127.0.0.1', 'stream'),
+      'S1'
+    );
+    expectRefusal(() => assertStreamTargetClear(runtime, ipInst, '[::1]', 'stream'), 'S1');
     expect(() => assertStreamTargetClear(runtime, inst, '10.0.0.20', 'stream')).not.toThrow();
 
     // S1 live-state check blocks protected proxy host #2 and stream targeting protected host, allows #1
@@ -189,12 +212,30 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
       forwarding_port: 81,
     });
     await expectRefusalAsync(assertProtectedDomainsClear(client, runtime, 'streams', 5), 'S1');
+    fake.streams.set(6, { id: 6, incoming_port: 8444 });
+    await expectRefusalAsync(assertProtectedDomainsClear(client, runtime, 'streams', 6), 'S1');
     fake.streams.delete(5);
+    fake.streams.delete(6);
     await expect(assertProtectedDomainsClear(client, runtime, 'streams', 1)).resolves.toBeDefined();
 
     // S1 fail-closed on malformed proxy host lacking domain_names
     fake.proxyHosts.set(9, { id: 9 });
     await expectRefusalAsync(assertProtectedDomainsClear(client, runtime, 'proxy-hosts', 9), 'S1');
+
+    // S1 fail-closed when upstream returns non-array for reverse dependency host list
+    const malformedListClient = new NpmClient(inst, {
+      fetchFn: async (input) => {
+        const u = input instanceof URL ? input.toString() : '';
+        if (u.endsWith('/api/tokens')) {
+          return new Response(JSON.stringify({ token: 'tok' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ unexpected: 'object' }), { status: 200 });
+      },
+    });
+    await expectRefusalAsync(
+      assertProtectedDependentsClear(malformedListClient, runtime, 'access-lists', 1),
+      'S1'
+    );
 
     // S1 reverse dependency scan blocks deleting cert #2 and access list #1 used by protected host #2
     await expectRefusalAsync(
@@ -268,6 +309,23 @@ describe('REQ-012, REQ-034 & REQ-035: Hybrid Safe Mode HMAC Planner, Drift Check
     expect(() => new HybridSafeModePlanner({ signingSecret: 'too-short' })).toThrow(
       NpmSecurityError
     );
+
+    // Default random signingSecret, ttlSeconds < 10 clamping, and explicitApproved: true
+    const defaultPlanner = new HybridSafeModePlanner();
+    const shortPlan = defaultPlanner.createPlan({
+      instanceId: 'default',
+      action: 'delete',
+      resourcePath: '/nginx/proxy-hosts',
+      targetId: 7,
+      previewSnapshot: { id: 7 },
+      ttlSeconds: 3, // clamped to 10s
+    });
+    expect(shortPlan.expiresAtMs - shortPlan.createdAtMs).toBe(10_000);
+    defaultPlanner.verifyAndConsume(shortPlan, {
+      approvalMode: 'elicitation-required',
+      explicitApproved: true,
+    });
+    expect(defaultPlanner.getConsumedNonceCount()).toBe(1);
 
     let clock = 1_000_000;
     const planner = new HybridSafeModePlanner({

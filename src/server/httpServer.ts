@@ -359,11 +359,16 @@ function analyzeRpcCalls(body: unknown): {
   const items = Array.isArray(body) ? body : [body];
   const calls = items.map(parseSingleToolCall).filter((c): c is ParsedToolCallInfo => c !== null);
   const mutationCost = calls.filter((c) => c.isMutation).length;
-  const readCost = Math.max(0, items.length - mutationCost);
+  const rawReadCost = Math.max(0, items.length - mutationCost);
+  const readCost = mutationCost === 0 ? Math.max(1, rawReadCost) : rawReadCost;
   return { calls, readCost, mutationCost };
 }
 
 const UNSET_BODY = Symbol('UNSET_BODY');
+
+function isEmptyBatch(body: unknown): boolean {
+  return Array.isArray(body) && body.length === 0;
+}
 
 function sendBodyParseError(
   req: http.IncomingMessage,
@@ -387,7 +392,15 @@ async function parseMcpBodyOrRespond(
     return UNSET_BODY;
   }
   try {
-    return await readJsonBody(req);
+    const body = await readJsonBody(req);
+    if (isEmptyBatch(body)) {
+      sendJson(res, 400, {
+        error: 'EMPTY_BATCH',
+        message: 'JSON-RPC batch array must not be empty.',
+      });
+      return UNSET_BODY;
+    }
+    return body;
   } catch (err) {
     sendBodyParseError(req, res, err);
     return UNSET_BODY;
@@ -433,13 +446,7 @@ function checkMcpRateLimits(
   readCost: number,
   mutationCost: number
 ): boolean {
-  if (mutationCost > 0 && !limiter.allow(rateKey, true, mutationCost)) {
-    return false;
-  }
-  if (readCost > 0 && !limiter.allow(rateKey, false, readCost)) {
-    return false;
-  }
-  return true;
+  return limiter.allowDual(rateKey, readCost, mutationCost);
 }
 
 async function handleAuthorizedMcpPost(
@@ -536,6 +543,19 @@ async function handleMetricsEndpoint(
   res.end(ctx.metrics.renderPrometheus(certSamples));
 }
 
+function rejectUnauthenticatedMcp(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  ctx: HttpDispatchContext
+): void {
+  const unauthKey = `unauth:${getClientIp(req, ctx.options)}`;
+  if (!ctx.rateLimiter.allow(unauthKey, false, 1)) {
+    sendJson(res, 429, { error: 'TOO_MANY_REQUESTS' }, { 'retry-after': '60' });
+    return;
+  }
+  sendUnauthorized(res, ctx.getServerOrigin());
+}
+
 async function handleMcpEndpoint(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -545,9 +565,13 @@ async function handleMcpEndpoint(
     sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' });
     return;
   }
+  if (!req.headers.authorization) {
+    rejectUnauthenticatedMcp(req, res, ctx);
+    return;
+  }
   const principal = authenticateHttpRequest(req.headers.authorization, ctx.preparedAuth);
   if (principal === null) {
-    sendUnauthorized(res, ctx.getServerOrigin());
+    rejectUnauthenticatedMcp(req, res, ctx);
     return;
   }
   ctx.auditState.principalId = principal.principalId;
@@ -627,6 +651,53 @@ function buildAuditOptionalFields(
   return out;
 }
 
+function logHttpError(options: StreamableHttpServerOptions, prefix: string, err: unknown): string {
+  const safeMsg = formatRedactedErrorLog(err);
+  const logFn = options.errorLogger ?? ((msg: string) => process.stderr.write(`${msg}\n`));
+  logFn(`[mcp-npm-http] ${prefix}: ${safeMsg}`);
+  return safeMsg;
+}
+
+function invokeAuditSinkSafely(
+  options: StreamableHttpServerOptions,
+  record: HttpAuditRecord
+): void {
+  if (!options.auditSink) {
+    return;
+  }
+  try {
+    options.auditSink(record);
+  } catch (err) {
+    logHttpError(options, 'audit sink error', err);
+  }
+}
+
+function flushAuditSinkSafely(options: StreamableHttpServerOptions): Promise<void> {
+  const flush = options.auditSink?.flush;
+  if (!flush) {
+    return Promise.resolve();
+  }
+  return Promise.resolve()
+    .then(() => flush())
+    .catch((err: unknown) => {
+      logHttpError(options, 'audit flush error', err);
+    });
+}
+
+function attachAuditFlushOnClose(server: http.Server, options: StreamableHttpServerOptions): void {
+  const originalClose = server.close.bind(server);
+  server.close = (cb?: (err?: Error) => void) =>
+    originalClose((err?: Error) => {
+      void flushAuditSinkSafely(options).finally(() => {
+        if (err) {
+          cb?.(err);
+        } else {
+          cb?.();
+        }
+      });
+    });
+}
+
 function emitAuditOnFinish(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -635,7 +706,7 @@ function emitAuditOnFinish(
 ): void {
   const durationMs = performance.now() - startedAt;
   ctx.metrics.record(res.statusCode, durationMs);
-  ctx.options.auditSink?.({
+  invokeAuditSinkSafely(ctx.options, {
     ts: new Date().toISOString(),
     method: req.method!,
     path: extractPathname(req.url!),
@@ -652,10 +723,7 @@ function handleRequestError(
   res: http.ServerResponse,
   ctx: HttpDispatchContext
 ): void {
-  const safeMsg = formatRedactedErrorLog(err);
-  ctx.auditState.error = safeMsg;
-  const logFn = ctx.options.errorLogger ?? ((msg: string) => process.stderr.write(`${msg}\n`));
-  logFn(`[mcp-npm-http] unhandled error: ${safeMsg}`);
+  ctx.auditState.error = logHttpError(ctx.options, 'unhandled error', err);
   if (!res.headersSent) {
     sendJson(res, 500, { error: 'INTERNAL_SERVER_ERROR' });
   }
@@ -723,6 +791,7 @@ export function createStreamableHttpServer(options: StreamableHttpServerOptions)
       }
     }
   });
+  attachAuditFlushOnClose(server, options);
   server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
   server.requestTimeout = HTTP_REQUEST_TIMEOUT_MS;
   server.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS;

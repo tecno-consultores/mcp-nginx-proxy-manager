@@ -3,6 +3,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { NpmClient } from '../client/npmClient.js';
 import { supportsNativeRestLogs } from '../client/versionCompat.js';
 import { NpmConfigError, NpmSecurityError, NpmValidationError } from '../security/errors.js';
@@ -44,6 +45,12 @@ function assertDirStats(stats: fs.Stats, resolved: string): void {
   if (!stats.isDirectory()) {
     throw new NpmConfigError(`Configured log_dir is not a directory: ${resolved}`);
   }
+  if (fs.realpathSync(resolved) !== resolved) {
+    throw new NpmSecurityError(
+      `Refusing log_dir with symlink ancestor: ${resolved}`,
+      'SYMLINK_BLOCKED'
+    );
+  }
 }
 
 function resolveLogDir(logDir: string | undefined): string {
@@ -83,14 +90,36 @@ function assertValidLogStats(stats: fs.Stats, fileName: string, maxBytes: number
   }
 }
 
-function countNewlines(buf: Buffer): number {
-  let count = 0;
-  for (const byte of buf) {
-    if (byte === 0x0a) {
-      count += 1;
-    }
+interface BackwardScanState {
+  completeNonEmptyLines: number;
+  currentLineHasContent: boolean;
+}
+
+function updateBackwardScanByte(byte: number, state: BackwardScanState): void {
+  if (byte === 0x0a) {
+    state.completeNonEmptyLines += state.currentLineHasContent ? 1 : 0;
+    state.currentLineHasContent = false;
+    return;
   }
-  return count;
+  if (byte !== 0x0d) {
+    state.currentLineHasContent = true;
+  }
+}
+
+function scanChunkBackward(buf: Buffer, state: BackwardScanState): void {
+  for (let i = buf.length - 1; i >= 0; i -= 1) {
+    updateBackwardScanByte(buf[i]!, state);
+  }
+}
+
+function finalizeTailBuffer(chunks: Buffer[], reachedStart: boolean): string {
+  chunks.reverse();
+  const combined = Buffer.concat(chunks);
+  if (reachedStart) {
+    return combined.toString('utf8');
+  }
+  const firstNewline = combined.indexOf(0x0a);
+  return combined.subarray(firstNewline + 1).toString('utf8');
 }
 
 async function readTailBufferAsync(
@@ -99,20 +128,18 @@ async function readTailBufferAsync(
   maxLines: number
 ): Promise<string> {
   let offset = fileSize;
-  let newlines = 0;
   const chunks: Buffer[] = [];
-  const targetNewlines = maxLines + 1;
-  while (offset > 0 && newlines < targetNewlines) {
+  const state: BackwardScanState = { completeNonEmptyLines: 0, currentLineHasContent: false };
+  while (offset > 0 && state.completeNonEmptyLines < maxLines) {
     const readSize = Math.min(CHUNK_BYTES, offset);
     offset -= readSize;
     const buf = Buffer.alloc(readSize);
     const { bytesRead } = await handle.read(buf, 0, readSize, offset);
     const slice = buf.subarray(0, bytesRead);
     chunks.push(slice);
-    newlines += countNewlines(slice);
+    scanChunkBackward(slice, state);
   }
-  chunks.reverse();
-  return Buffer.concat(chunks).toString('utf8');
+  return finalizeTailBuffer(chunks, offset === 0);
 }
 
 function stripTrailingCr(raw: string): string {
@@ -148,6 +175,7 @@ async function streamSearchTailAsync(
 ): Promise<string[]> {
   const needleLower = search.toLowerCase();
   const ring: string[] = [];
+  const decoder = new StringDecoder('utf8');
   let offset = 0;
   let carry = '';
   const buf = Buffer.alloc(CHUNK_BYTES);
@@ -158,11 +186,12 @@ async function streamSearchTailAsync(
       break;
     }
     offset += bytesRead;
-    const parts = (carry + buf.subarray(0, bytesRead).toString('utf8')).split('\n');
+    const decoded = decoder.write(buf.subarray(0, bytesRead));
+    const parts = (carry + decoded).split('\n');
     carry = parts.pop() ?? '';
     appendMatchingLines(ring, parts, needleLower, maxLines);
   }
-  appendMatchingLines(ring, [carry], needleLower, maxLines);
+  appendMatchingLines(ring, [carry + decoder.end()], needleLower, maxLines);
   return ring;
 }
 
@@ -174,13 +203,28 @@ function splitTailLines(rawText: string, maxLines: number): string[] {
     .slice(-maxLines);
 }
 
-function inspectLogEntry(dir: string, name: string): LocalLogSourceEntry | null {
+function lstatLogFileOrNull(filePath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function isRegularLogFile(st: fs.Stats | null): st is fs.Stats {
+  return st !== null && !st.isSymbolicLink() && st.isFile();
+}
+
+export function inspectLogEntry(dir: string, name: string): LocalLogSourceEntry | null {
   const match = LOG_FILE_RE.exec(name);
   if (!match) {
     return null;
   }
-  const st = fs.lstatSync(path.join(dir, name));
-  if (st.isSymbolicLink() || !st.isFile()) {
+  const st = lstatLogFileOrNull(path.join(dir, name));
+  if (!isRegularLogFile(st)) {
     return null;
   }
   return {

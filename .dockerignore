@@ -9,3 +9,5 @@ tests
 .stryker-tmp
 *.tgz
 .env*
+**/.env*
+config/npm-fleet.yaml

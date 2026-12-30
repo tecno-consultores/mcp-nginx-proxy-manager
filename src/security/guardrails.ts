@@ -4,6 +4,7 @@
 import type { NpmClient } from '../client/npmClient.js';
 import type { NpmInstanceConfig, RuntimeConfig } from '../config/inventory.js';
 import { NpmSecurityError } from './errors.js';
+import { canonicalizeIpLiteral } from './ipCidr.js';
 import { validateStrictUserId } from './validators.js';
 
 export type HostFamily = 'proxy-hosts' | 'redirection-hosts' | 'dead-hosts' | 'streams';
@@ -47,7 +48,8 @@ export class GuardrailRefusalError extends NpmSecurityError {
 }
 
 function normalizeDomain(domain: string): string {
-  return domain.trim().toLowerCase().replace(/\.$/, '');
+  const trimmed = domain.trim().toLowerCase().replace(/\.$/, '');
+  return canonicalizeIpLiteral(trimmed) ?? trimmed;
 }
 
 function wildcardCovers(pattern: string, candidate: string): boolean {
@@ -251,16 +253,28 @@ export function assertIncomingProtectedDomainsClear(
   }
 }
 
+function extractRequiredStreamTarget(forwardingHost: unknown, context: string): string {
+  if (typeof forwardingHost !== 'string' || forwardingHost.trim().length === 0) {
+    throw new GuardrailRefusalError({
+      control: 'S1',
+      message: `Stream object on ${context} lacks forwarding_host; refusing fail-closed under S1.`,
+      remedy:
+        'Inspect streams with npm_list_streams or set NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE=true if safe.',
+    });
+  }
+  return normalizeDomain(forwardingHost);
+}
+
 export function assertStreamTargetClear(
   runtime: RuntimeConfig,
   instance: NpmInstanceConfig,
   forwardingHost: unknown,
   context: string
 ): void {
-  if (isProtectedDomainOverrideActive(runtime) || typeof forwardingHost !== 'string') {
+  if (isProtectedDomainOverrideActive(runtime)) {
     return;
   }
-  const normalizedTarget = normalizeDomain(forwardingHost);
+  const normalizedTarget = extractRequiredStreamTarget(forwardingHost, context);
   const hits = matchedProtectedDomains([normalizedTarget], instance.protectedDomains);
   if (hits.length > 0) {
     throw new GuardrailRefusalError({
@@ -343,15 +357,24 @@ function hostProtectedHitsForDep(
     : [];
 }
 
+function assertHostListArray(hosts: unknown, family: HostFamily): readonly unknown[] {
+  if (!Array.isArray(hosts)) {
+    throw new GuardrailRefusalError({
+      control: 'S1',
+      message: `Live /nginx/${family} list response is not an array; refusing fail-closed under S1.`,
+      remedy:
+        'Inspect upstream /nginx host lists or set NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE=true if safe.',
+    });
+  }
+  return hosts;
+}
+
 function findProtectedDependentHits(
-  hosts: unknown,
+  hosts: readonly unknown[],
   field: string,
   targetId: number,
   protectedDomains: readonly string[]
 ): string[] {
-  if (!Array.isArray(hosts)) {
-    return [];
-  }
   const hits = hosts.flatMap((raw) =>
     hostProtectedHitsForDep(raw, field, targetId, protectedDomains)
   );
@@ -370,7 +393,8 @@ export async function assertProtectedDependentsClear(
   const field = DEPENDENCY_FIELD_MAP[depKind];
   const families = DEPENDENCY_FAMILIES_MAP[depKind];
   for (const family of families) {
-    const hosts = await client.get<unknown>(`/nginx/${family}`);
+    const rawHosts = await client.get<unknown>(`/nginx/${family}`);
+    const hosts = assertHostListArray(rawHosts, family);
     const hits = findProtectedDependentHits(hosts, field, targetId, client.config.protectedDomains);
     if (hits.length > 0) {
       throw new GuardrailRefusalError({

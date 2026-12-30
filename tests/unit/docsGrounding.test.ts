@@ -153,6 +153,15 @@ describe('REQ-013 & REQ-038: Official nginxproxymanager.com & OpenAPI Docs Groun
     expect(extractReadableDocText('<html><body><p>No Main</p><script>unclosed')).toBe('No Main');
     expect(extractReadableDocText('<main><p>Unclosed Main</p>')).toBe('Unclosed Main');
 
+    // Tag-name boundary check: <header> must NOT match <head> and <nav-link> must NOT match <nav>
+    const headerHtml =
+      '<main><header><h1>Title</h1></header><nav-link>Keep Link</nav-link><head><title>Skip</title></head><p>Body text</p></main>';
+    const headerText = extractReadableDocText(headerHtml);
+    expect(headerText).toContain('Title');
+    expect(headerText).toContain('Keep Link');
+    expect(headerText).toContain('Body text');
+    expect(headerText).not.toContain('Skip');
+
     const fetched = await getNpmDocTopic(
       { doc_path_or_url: '/advanced-config/', max_characters: 256 },
       { dnsLookupFn: PUBLIC_DNS, fetchFn: async () => new Response(html, { status: 200 }) }

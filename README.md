@@ -103,7 +103,7 @@ For containerized deployments, `docker-compose.yml` works out-of-the-box with si
 
 - **FINOS CALM Architecture:** [architecture/mcp-nginx-proxy-manager.calm.json](architecture/mcp-nginx-proxy-manager.calm.json)
 - **ADRs:** [ADR-0001](docs/adr/0001-record-architecture-decisions.md) · [ADR-0002](docs/adr/0002-rest-first-hybrid-safemode-and-docs-grounding.md)
-- **EARS Specifications:** [Wave 1 (`v0.1.0`)](docs/specs/features/v010-foundation-security-and-client.spec.md) · [Wave 2 (`v0.2.0`)](docs/specs/features/v020-guardrails-tools-docs-and-secops.spec.md) · [Wave 3 (`v1.0.0`)](docs/specs/features/v030-http-transport-cli-and-release.spec.md) · [Wave 4 (`v1.1.0`)](docs/specs/features/v110-update-check-and-upgrade.spec.md) · [Wave 5 (`v1.2.0`)](docs/specs/features/v120-security-hardening-runtime-and-real-tests.spec.md)
+- **EARS Specifications:** [Wave 1 (`v0.1.0`)](docs/specs/features/v010-foundation-security-and-client.spec.md) · [Wave 2 (`v0.2.0`)](docs/specs/features/v020-guardrails-tools-docs-and-secops.spec.md) · [Wave 3 (`v1.0.0`)](docs/specs/features/v030-http-transport-cli-and-release.spec.md) · [Wave 4 (`v1.1.0`)](docs/specs/features/v110-doctor-update-check-and-upgrade.spec.md) · [Wave 5 (`v1.2.0`)](docs/specs/features/v120-security-hardening-runtime-and-real-tests.spec.md)
 - **Security Policy:** [SECURITY.md](SECURITY.md) ([ES](SECURITY.es.md))
 - **Testing & Rule Zero Docker QA:** [TESTING.md](TESTING.md) ([ES](TESTING.es.md))
 - **Roadmap:** [ROADMAP.md](ROADMAP.md) ([ES](ROADMAP.es.md))

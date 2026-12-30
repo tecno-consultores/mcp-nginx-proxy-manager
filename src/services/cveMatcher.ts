@@ -66,9 +66,22 @@ const CVSS_METRIC_KEYS = [
   'cvssMetricV2',
 ] as const;
 
+const LEADING_DIGITS_RE = /^\d+/;
+const WILDCARD_CPE_VERSIONS = new Set(['', '*', '-']);
+
+function parseSemverSegment(segment: string | undefined): number {
+  const match = LEADING_DIGITS_RE.exec(segment ?? '');
+  return match ? Number(match[0]) : 0;
+}
+
 function parseSemver(version: string): readonly [number, number, number] {
-  const parts = version.replace(/^v/i, '').split('.').map(Number);
-  return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+  const trimmed = version.trim();
+  const body = trimmed.startsWith('v') || trimmed.startsWith('V') ? trimmed.slice(1) : trimmed;
+  const parts = body.split('.');
+  if (!LEADING_DIGITS_RE.test(parts[0] ?? '')) {
+    return [0, 0, 0];
+  }
+  return [parseSemverSegment(parts[0]), parseSemverSegment(parts[1]), parseSemverSegment(parts[2])];
 }
 
 function compareSemver(a: string, b: string): number {
@@ -133,7 +146,9 @@ function extractDescription(cve: Record<string, unknown>, id: string): string {
 
 interface CpeMatchRange {
   readonly vulnerable?: boolean;
+  readonly criteria?: string;
   readonly versionStartIncluding?: string;
+  readonly versionStartExcluding?: string;
   readonly versionEndExcluding?: string;
   readonly versionEndIncluding?: string;
 }
@@ -157,31 +172,66 @@ function checkEndIncluding(detected: string, upper: string): string | null {
   return compareSemver(detected, upper) <= 0 ? `>${upper}` : null;
 }
 
+function failsStartIncluding(detected: string, start: string | undefined): boolean {
+  return Boolean(start && compareSemver(detected, start) < 0);
+}
+
+function failsStartExcluding(detected: string, start: string | undefined): boolean {
+  return Boolean(start && compareSemver(detected, start) <= 0);
+}
+
+function matchesLowerBound(detected: string, range: CpeMatchRange): boolean {
+  return (
+    !failsStartIncluding(detected, range.versionStartIncluding) &&
+    !failsStartExcluding(detected, range.versionStartExcluding)
+  );
+}
+
+function hasLowerBound(range: CpeMatchRange): boolean {
+  return Boolean(range.versionStartIncluding || range.versionStartExcluding);
+}
+
+function hasUpperBound(range: CpeMatchRange): boolean {
+  return Boolean(range.versionEndExcluding || range.versionEndIncluding);
+}
+
 function matchesUpperBound(detected: string, range: CpeMatchRange): string | null {
   if (range.versionEndExcluding) {
     return checkEndExcluding(detected, range.versionEndExcluding);
   }
-  if (range.versionEndIncluding) {
-    return checkEndIncluding(detected, range.versionEndIncluding);
+  return checkEndIncluding(detected, range.versionEndIncluding!);
+}
+
+function extractExactCpeVersion(criteria: string | undefined): string | null {
+  const field = criteria?.split(':')[5]?.trim() ?? '';
+  return WILDCARD_CPE_VERSIONS.has(field) ? null : field;
+}
+
+function matchesExactCpeOrUnbounded(detected: string, range: CpeMatchRange): string | null {
+  if (hasLowerBound(range)) {
+    return 'unverified';
   }
-  return 'unverified';
+  const exactVer = extractExactCpeVersion(range.criteria);
+  if (exactVer === null) {
+    return 'unverified';
+  }
+  return compareSemver(detected, exactVer) === 0 ? `>${exactVer}` : null;
 }
 
 function matchesCpeRange(detected: string, range: CpeMatchRange): string | null {
-  if (range.versionStartIncluding && compareSemver(detected, range.versionStartIncluding) < 0) {
+  if (!matchesLowerBound(detected, range)) {
     return null;
   }
-  return matchesUpperBound(detected, range);
+  if (hasUpperBound(range)) {
+    return matchesUpperBound(detected, range);
+  }
+  return matchesExactCpeOrUnbounded(detected, range);
 }
 
-function resolveMatchedFixedVersion(
-  cve: Record<string, unknown>,
+function findFirstMatchingRange(
+  ranges: readonly CpeMatchRange[],
   detectedVersion: string
 ): string | null {
-  const ranges = collectCpeMatches(cve);
-  if (ranges.length === 0) {
-    return 'unverified';
-  }
   for (const range of ranges) {
     const fixed = matchesCpeRange(detectedVersion, range);
     if (fixed !== null) {
@@ -191,9 +241,27 @@ function resolveMatchedFixedVersion(
   return null;
 }
 
+function resolveMatchedFixedVersion(
+  cve: Record<string, unknown>,
+  detectedVersion: string
+): string | null {
+  const hasConfigurations = Array.isArray(cve.configurations) && cve.configurations.length > 0;
+  const ranges = collectCpeMatches(cve);
+  if (ranges.length === 0) {
+    return hasConfigurations ? null : 'unverified';
+  }
+  return findFirstMatchingRange(ranges, detectedVersion);
+}
+
+function isActiveCveRecord(
+  cve: Record<string, unknown> | undefined
+): cve is Record<string, unknown> & { readonly id: string } {
+  return Boolean(cve && typeof cve.id === 'string' && cve.vulnStatus !== 'Rejected');
+}
+
 function toNvdAdvisory(item: unknown, detectedVersion: string): NpmCveAdvisory | null {
   const cve = (item as { cve?: Record<string, unknown> } | null)?.cve;
-  if (!cve || typeof cve.id !== 'string') {
+  if (!isActiveCveRecord(cve)) {
     return null;
   }
   const fixedVersion = resolveMatchedFixedVersion(cve, detectedVersion);

@@ -11,6 +11,7 @@ import { DEFAULT_PROXY_DEFAULTS, type NpmInstanceConfig } from '../../src/config
 import {
   fetchAdaptiveLogSources,
   fetchAdaptiveLogTail,
+  inspectLogEntry,
   listLocalLogFiles,
   readLocalProxyHostLogs,
 } from '../../src/logs/nginxLogReader.js';
@@ -156,12 +157,61 @@ describe('REQ-009 & REQ-038: Adaptive Logs (Native v2.17+ REST & Async Streaming
       readLocalProxyHostLogs({ logDir: dir, hostId: 1, channel: 'access', maxBytes: 5 })
     ).rejects.toThrow(NpmValidationError);
 
-    // Symlink log_dir & non-directory log_dir refused
+    // Symlink log_dir, ancestor symlink log_dir & non-directory log_dir refused
     const symDir = path.join(os.tmpdir(), `mcp-npm-logsym-${Date.now()}`);
     tempDirs.push(symDir);
     fs.symlinkSync(dir, symDir);
     expect(() => listLocalLogFiles(symDir)).toThrow(NpmSecurityError);
+    const childDir = path.join(dir, 'nested-logs');
+    fs.mkdirSync(childDir);
+    expect(() => listLocalLogFiles(path.join(symDir, 'nested-logs'))).toThrow(NpmSecurityError);
     expect(() => listLocalLogFiles(accessFile)).toThrow(NpmConfigError);
+
+    // Tail with >64KiB of blank lines (\n and \r\n) + offset > 0: reads past blank chunks and returns exact complete lines with NO truncated mid-line prefix
+    const blankPrefixLines = Array.from(
+      { length: 1500 },
+      (_, i) => `FULL_LINE_${String(i).padStart(4, '0')}_${'p'.repeat(40)}`
+    ).join('\n');
+    const blankGap = '\n\r\n'.repeat(24_000); // ~72 KiB of blank lines spanning >1 full 64KiB chunk
+    const blankTailContent = `${blankPrefixLines}\nREAL_BEFORE_BLANKS_1\nREAL_BEFORE_BLANKS_2\n${blankGap}COMPLETE_TAIL_1\r\n\n\nCOMPLETE_TAIL_2\n\n\n`;
+    fs.writeFileSync(path.join(dir, 'proxy-host-6_access.log'), blankTailContent);
+    const blankTail = await readLocalProxyHostLogs({
+      logDir: dir,
+      hostId: 6,
+      channel: 'access',
+      lines: 5,
+    });
+    expect(blankTail.returned_lines).toBe(5);
+    expect(blankTail.lines).toEqual([
+      `FULL_LINE_1499_${'p'.repeat(40)}`,
+      'REAL_BEFORE_BLANKS_1',
+      'REAL_BEFORE_BLANKS_2',
+      'COMPLETE_TAIL_1',
+      'COMPLETE_TAIL_2',
+    ]);
+
+    // Multi-byte UTF-8 spanning exact 64 KiB (65536-byte) chunk boundary in streaming search has zero U+FFFD corruption
+    const padBytes = 65_534; // places 4-byte emoji '🔥' across bytes 65534..65537 (splitting 65536 boundary)
+    const utf8ChunkBuf = Buffer.concat([
+      Buffer.from(`${'a'.repeat(padBytes - 1)}\n`, 'utf8'), // byte length = 65534
+      Buffer.from('🔥café-boundary-match\n', 'utf8'),
+    ]);
+    // Adjust so the emoji itself straddles byte 65536 (bytes 65534,65535 in chunk 1; bytes 65536,65537 in chunk 2)
+    expect(utf8ChunkBuf.subarray(65534, 65538).toString('utf8')).toBe('🔥');
+    fs.writeFileSync(path.join(dir, 'proxy-host-7_access.log'), utf8ChunkBuf);
+    const utf8Search = await readLocalProxyHostLogs({
+      logDir: dir,
+      hostId: 7,
+      channel: 'access',
+      search: '🔥café-boundary',
+    });
+    expect(utf8Search.returned_lines).toBe(1);
+    expect(utf8Search.lines[0]).toBe('🔥café-boundary-match');
+    expect(utf8Search.lines[0]).not.toContain('\uFFFD');
+
+    // Logrotate ENOENT race tolerance in inspectLogEntry (returns null on ENOENT, rethrows non-ENOENT)
+    expect(inspectLogEntry(dir, 'proxy-host-77_access.log')).toBeNull();
+    expect(() => inspectLogEntry(accessFile, 'proxy-host-1_access.log')).toThrow();
 
     // Missing file & missing logDir
     await expect(

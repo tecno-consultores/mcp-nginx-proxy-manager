@@ -72,12 +72,24 @@ export function saveGoldenSnapshot0600(
   return { filePath, sha256Path, sha256 };
 }
 
+function sidecarExistsOrSymlink(sidecarPath: string): boolean {
+  try {
+    fs.lstatSync(sidecarPath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
+    throw err;
+  }
+}
+
 function resolveExpectedSha(baselinePath: string, expectedSha256?: string): string | undefined {
   if (expectedSha256 !== undefined) {
     return expectedSha256.trim().toLowerCase();
   }
   const sidecarPath = `${baselinePath}.sha256`;
-  return fs.existsSync(sidecarPath)
+  return sidecarExistsOrSymlink(sidecarPath)
     ? readSecureTextFile(sidecarPath).trim().toLowerCase()
     : undefined;
 }
@@ -89,7 +101,7 @@ function verifyBaselineIntegrity(
   expectedSha256?: string
 ): void {
   const expected = resolveExpectedSha(baselinePath, expectedSha256);
-  if (expected && expected !== baselineSha256) {
+  if (expected !== undefined && expected !== baselineSha256) {
     throw new NpmSecurityError(
       `Golden baseline SHA-256 mismatch for ${baselinePath}.`,
       'BASELINE_INTEGRITY_FAILED'
@@ -186,11 +198,11 @@ function diffSingleKey(
   },
   out: ConfigDriftEntry[]
 ): void {
-  if (!(ctx.key in ctx.liveObj)) {
+  if (!Object.hasOwn(ctx.liveObj, ctx.key)) {
     out.push({ path: ctx.childPath, kind: 'removed', baseline: ctx.baseObj[ctx.key] });
     return;
   }
-  if (!(ctx.key in ctx.baseObj)) {
+  if (!Object.hasOwn(ctx.baseObj, ctx.key)) {
     out.push({ path: ctx.childPath, kind: 'added', live: ctx.liveObj[ctx.key] });
     return;
   }

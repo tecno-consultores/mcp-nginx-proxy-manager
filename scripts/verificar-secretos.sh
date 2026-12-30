@@ -49,16 +49,20 @@ if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside
 fi
 
 while IFS= read -r -d '' local_env; do
+  if [ -L "${local_env}" ]; then
+    echo "ERROR: Local secret file '${local_env}' must not be a symlink (SEG-01)." >&2
+    exit 1
+  fi
   base_env="$(basename "${local_env}")"
   case "${base_env}" in
     *.example | *.template | *.sample) continue ;;
   esac
   mode_oct="$(stat -c '%a' "${local_env}" 2>/dev/null || stat -f '%Lp' "${local_env}" 2>/dev/null || echo "")"
-  if [ -n "${mode_oct}" ] && [ $((8#${mode_oct} & 8#077)) -ne 0 ]; then
-    echo "ERROR: Local secret file '${local_env}' has unsafe permissions ${mode_oct}; chmod 0600 required (SEG-01)." >&2
+  if [ -z "${mode_oct}" ] || [[ ! "${mode_oct}" =~ ^[0-7]+$ ]] || [ $((8#${mode_oct} & 8#077)) -ne 0 ]; then
+    echo "ERROR: Local secret file '${local_env}' has unsafe permissions ${mode_oct:-unknown}; chmod 0600 required (SEG-01)." >&2
     exit 1
   fi
-done < <(find "${REPO_ROOT}" -maxdepth 3 \( -name '.env' -o -name '.env.*' \) -type f \
+done < <(find "${REPO_ROOT}" -maxdepth 3 \( -name '.env' -o -name '.env.*' \) \( -type f -o -type l \) \
   -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/.agents/*' -not -path '*/tests/*' -print0 2>/dev/null)
 
 echo "▶ [QA-11X] Running offline Trivy secret scan..."

@@ -203,34 +203,58 @@ function resolveNpxRoot(homeDir: string, customCache?: string): string {
   return trimmed ? path.join(trimmed, '_npx') : path.join(homeDir, '.npm', '_npx');
 }
 
+function inspectComponentLstat(cursor: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(cursor);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function assertComponentNotSymlink(cursor: string): boolean {
+  const stats = inspectComponentLstat(cursor);
+  if (stats === null) {
+    return false;
+  }
+  if (stats.isSymbolicLink()) {
+    throw new NpmSecurityError(`Refusing symlink in npx cache path: ${cursor}`, 'SYMLINK_BLOCKED');
+  }
+  return true;
+}
+
 function assertBoundaryNotSymlink(boundary: string): void {
   const resolved = path.resolve(boundary);
-  const parent = path.dirname(resolved);
-  if (fs.existsSync(parent) && fs.lstatSync(parent).isSymbolicLink()) {
-    throw new NpmSecurityError(
-      `Refusing symlink parent for npx cache root: ${parent}`,
-      'SYMLINK_BLOCKED'
-    );
+  let cursor = path.parse(resolved).root;
+  const parts = resolved.slice(cursor.length).split(path.sep).filter(Boolean);
+  for (const part of parts) {
+    cursor = path.join(cursor, part);
+    if (!assertComponentNotSymlink(cursor)) {
+      return;
+    }
   }
-  if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink()) {
-    throw new NpmSecurityError(`Refusing symlink npx cache root: ${resolved}`, 'SYMLINK_BLOCKED');
+}
+
+function collectSharedHashTargets(pkgDir: string, binPath: string, targets: string[]): void {
+  if (inspectComponentLstat(pkgDir) !== null) {
+    targets.push(pkgDir);
+  }
+  if (inspectComponentLstat(binPath) !== null) {
+    targets.push(binPath);
   }
 }
 
 function collectTargetsForHashDir(npxRoot: string, hashDirName: string, targets: string[]): void {
   const hashDirPath = path.join(npxRoot, hashDirName);
   const pkgDir = path.join(hashDirPath, 'node_modules', ...PACKAGE_NAME.split('/'));
-  if (!fs.existsSync(pkgDir)) {
-    return;
-  }
-  if (isExclusivePackageNpxHash(hashDirPath)) {
-    targets.push(hashDirPath);
-    return;
-  }
-  targets.push(pkgDir);
   const binPath = path.join(hashDirPath, 'node_modules', '.bin', CLI_BIN_NAME);
-  if (fs.existsSync(binPath)) {
-    targets.push(binPath);
+  const before = targets.length;
+  collectSharedHashTargets(pkgDir, binPath, targets);
+  if (targets.length > before && isExclusivePackageNpxHash(hashDirPath)) {
+    targets.length = before;
+    targets.push(hashDirPath);
   }
 }
 

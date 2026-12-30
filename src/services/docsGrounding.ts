@@ -477,22 +477,34 @@ export async function searchNpmDocs(
   };
 }
 
+const TAG_BOUNDARY_CHARS = new Set(['>', '/', ' ', '\t', '\n', '\r']);
+
+function isTagNameBoundary(ch: string | undefined): boolean {
+  return ch === undefined || TAG_BOUNDARY_CHARS.has(ch);
+}
+
+function findOpeningTagIndex(lower: string, openToken: string, from: number): number {
+  let idx = lower.indexOf(openToken, from);
+  while (idx !== -1 && !isTagNameBoundary(lower[idx + openToken.length])) {
+    idx = lower.indexOf(openToken, idx + openToken.length);
+  }
+  return idx;
+}
+
 function stripPairedBlock(text: string, tagName: string): string {
   const openToken = `<${tagName}`;
   const closeToken = `</${tagName}>`;
   let out = text;
-  for (;;) {
-    const lower = out.toLowerCase();
-    const start = lower.indexOf(openToken);
-    if (start === -1) {
-      return out;
-    }
-    const end = lower.indexOf(closeToken, start);
+  let start = findOpeningTagIndex(out.toLowerCase(), openToken, 0);
+  while (start !== -1) {
+    const end = out.toLowerCase().indexOf(closeToken, start);
     if (end === -1) {
       return out.slice(0, start);
     }
     out = `${out.slice(0, start)} ${out.slice(end + closeToken.length)}`;
+    start = findOpeningTagIndex(out.toLowerCase(), openToken, start + 1);
   }
+  return out;
 }
 
 function stripLeadingComments(raw: string): string {

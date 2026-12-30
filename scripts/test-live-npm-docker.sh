@@ -15,6 +15,11 @@ if [[ "${EUID}" -eq 0 ]] && [ ! -f /.dockerenv ]; then
   exit 1
 fi
 
+if [[ "$#" -gt 1 ]]; then
+  echo "ERROR: Unexpected extra argument '$2'." >&2
+  exit 2
+fi
+
 case "${1:-}" in
   "") ;;
   -h | --help)
@@ -30,7 +35,7 @@ esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${MCP_NPM_REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
-NPM_IMAGE="${NPM_TEST_IMAGE:-jc21/nginx-proxy-manager:2.17.1}"
+NPM_IMAGE="${NPM_TEST_IMAGE:-jc21/nginx-proxy-manager:2.17.1@sha256:d2af7b6fd844a03d20a4db93d0ec78391d66a87d71682ea84865bbb2493ad7de}"
 NODE_IMAGE="sinfallas/base-node-ionic:26@sha256:6f47c02a88b79e8123ee461b2098fedc553ab253df81e13f9bb9a21e5a6b2a77"
 NET_NAME="mcp-npm-live-it-$$"
 NPM_CTR="mcp-npm-live-npm-$$"
@@ -45,13 +50,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -f "${REPO_ROOT}/dist/index.js" ]]; then
-  echo "▶ [QA-11X] Building dist/ before live Docker integration run..."
-  "${REPO_ROOT}/scripts/qa.sh" build
-fi
+echo "▶ [QA-11X] Building dist/ before live Docker integration run..."
+"${REPO_ROOT}/scripts/qa.sh" build
 
 echo "▶ [QA-11X] Creating isolated Docker bridge network ${NET_NAME}..."
-docker network create "${NET_NAME}" >/dev/null
+docker network create --internal "${NET_NAME}" >/dev/null
 
 echo "▶ [QA-11X] Starting ephemeral ${NPM_IMAGE} container..."
 docker run -d --rm --restart=no \
@@ -176,7 +179,7 @@ docker run --rm --restart=no \
           name: "npm_manage_account_or_setting",
           arguments: { target: "user", id: "me", body: { name: "pwn" } },
         });
-        if (s7Blocked.structuredContent.status !== "REFUSED" || s7Blocked.structuredContent.error?.control !== "S7") {
+        if (s7Blocked.structuredContent.status !== "REFUSED" || s7Blocked.structuredContent.data?.control !== "S7") {
           throw new Error("Expected S7 refusal when NPM_ALLOW_ACCOUNT_MUTATION=true: " + JSON.stringify(s7Blocked.structuredContent));
         }
 
@@ -215,7 +218,9 @@ docker run --rm --restart=no \
           });
           if (met.status !== 200) throw new Error("Live HTTP /metrics failed with secops token");
           const metText = await met.text();
-          if (!metText.includes("npm_http_requests_total")) throw new Error("Missing Prometheus metric");
+          if (!metText.includes("mcp_npm_http_requests_total") || !metText.includes("npm_certificate_expiry_timestamp_seconds")) {
+            throw new Error("Missing Prometheus metrics");
+          }
         } finally {
           await httpRuntime.close();
         }

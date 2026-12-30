@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Tecno Consultores
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -16,6 +16,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { fetch as undiciFetch } from 'undici';
 import { afterEach, describe, expect, it } from 'vitest';
+import { InstanceCircuitBreaker } from '../../src/client/circuitBreaker.js';
 import { NpmClient } from '../../src/client/npmClient.js';
 import { DEFAULT_PROXY_DEFAULTS, type NpmInstanceConfig } from '../../src/config/inventory.js';
 import { startMcpRuntime } from '../../src/runtime/bootstrap.js';
@@ -149,30 +150,43 @@ async function readIncomingBody(req: http.IncomingMessage): Promise<string | und
   return chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : undefined;
 }
 
+async function proxyToFakeFetch(
+  fakeFetch: typeof fetch,
+  scheme: 'http' | 'https',
+  req: http.IncomingMessage,
+  res: http.ServerResponse
+): Promise<void> {
+  const body = await readIncomingBody(req);
+  const headers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (typeof v === 'string') {
+      headers[k] = v;
+    }
+  }
+  const response = await fakeFetch(`${scheme}://127.0.0.1${req.url ?? '/'}`, {
+    method: req.method ?? 'GET',
+    headers,
+    ...(body !== undefined ? { body } : {}),
+  });
+  res.statusCode = response.status;
+  response.headers.forEach((val, key) => res.setHeader(key, val));
+  res.end(Buffer.from(await response.arrayBuffer()));
+}
+
+function handleAsyncServerError(res: http.ServerResponse): void {
+  if (!res.writableEnded) {
+    res.statusCode = 500;
+    res.end();
+  }
+}
+
 async function startHttpFakeNpmServer(fake: FakeNpmServer): Promise<{
   readonly port: number;
   readonly close: () => Promise<void>;
 }> {
   const fakeFetch = fake.createFetch();
   const server = http.createServer((req, res) => {
-    void (async () => {
-      const body = await readIncomingBody(req);
-      const headers: Record<string, string> = {};
-      for (const [k, v] of Object.entries(req.headers)) {
-        if (typeof v === 'string') {
-          headers[k] = v;
-        }
-      }
-      const response = await fakeFetch(`http://127.0.0.1${req.url ?? '/'}`, {
-        method: req.method ?? 'GET',
-        headers,
-        ...(body !== undefined ? { body } : {}),
-      });
-      res.statusCode = response.status;
-      response.headers.forEach((val, key) => res.setHeader(key, val));
-      const buf = Buffer.from(await response.arrayBuffer());
-      res.end(buf);
-    })();
+    void proxyToFakeFetch(fakeFetch, 'http', req, res).catch(() => handleAsyncServerError(res));
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const addr = server.address() as net.AddressInfo;
@@ -180,6 +194,85 @@ async function startHttpFakeNpmServer(fake: FakeNpmServer): Promise<{
     port: addr.port,
     close: () =>
       new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
+  };
+}
+
+function runStdioSigtermExitCheck(npmPort: number): Promise<{
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+}> {
+  const child = spawn(process.execPath, [DIST_CLI, 'serve', '--stdio'], {
+    env: {
+      ...process.env,
+      NPM_URL: `http://127.0.0.1:${npmPort}`,
+      NPM_EMAIL: 'agent@example.com',
+      NPM_PASSWORD: 'correct-secret',
+      NPM_OFFLINE: 'true',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  return new Promise((resolve, reject) => {
+    let stdoutBuf = '';
+    let signaled = false;
+    const killTimeout = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error('Timed out waiting for SIGTERM graceful exit'));
+    }, 5000);
+    killTimeout.unref();
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      if (!signaled && stdoutBuf.includes('"id":1')) {
+        signaled = true;
+        const sigTimer = setTimeout(() => child.kill('SIGTERM'), 25);
+        sigTimer.unref();
+      }
+    });
+    child.once('error', (err) => {
+      clearTimeout(killTimeout);
+      reject(err);
+    });
+    child.once('exit', (code, signal) => {
+      clearTimeout(killTimeout);
+      resolve({ code, signal });
+    });
+    child.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'sigterm-test', version: '1.0.0' },
+        },
+      })}\n`
+    );
+  });
+}
+
+async function startToggleableFlakyNpmServer(fake: FakeNpmServer): Promise<{
+  readonly port: number;
+  readonly setFailMode: (fail: boolean) => void;
+  readonly close: () => Promise<void>;
+}> {
+  let failMode = true;
+  const fakeFetch = fake.createFetch();
+  const server = http.createServer((req, res) => {
+    if (failMode) {
+      res.statusCode = 503;
+      res.end(JSON.stringify({ error: { message: 'upstream overloaded' } }));
+      return;
+    }
+    void proxyToFakeFetch(fakeFetch, 'http', req, res).catch(() => handleAsyncServerError(res));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as net.AddressInfo).port;
+  return {
+    port,
+    setFailMode: (fail: boolean) => {
+      failMode = fail;
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
 
@@ -266,6 +359,11 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
       await client.close();
       await npmSrv.close();
     }
+
+    // Real OS SIGTERM on spawned dist/cli.js serve --stdio must exit cleanly with code 0
+    const exitResult = await runStdioSigtermExitCheck(npmSrv.port);
+    expect(exitResult.code).toBe(0);
+    expect(exitResult.signal).toBeNull();
   });
 
   it('REQ-031 & REQ-040 enforces real HTTPS custom CA and pre-HTTP-byte SHA-256 TOFU pinning on local https.createServer', async () => {
@@ -278,22 +376,10 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
     const srv = https.createServer(
       { key: bundle.leafKeyPem, cert: bundle.leafCertPem },
       (req, res) => {
-        void (async () => {
-          httpsRequestsReceived += 1;
-          const body = await readIncomingBody(req);
-          const headers: Record<string, string> = {};
-          for (const [k, v] of Object.entries(req.headers)) {
-            if (typeof v === 'string') headers[k] = v;
-          }
-          const response = await fakeFetch(`https://127.0.0.1${req.url ?? '/'}`, {
-            method: req.method ?? 'GET',
-            headers,
-            ...(body !== undefined ? { body } : {}),
-          });
-          res.statusCode = response.status;
-          response.headers.forEach((val, key) => res.setHeader(key, val));
-          res.end(Buffer.from(await response.arrayBuffer()));
-        })();
+        httpsRequestsReceived += 1;
+        void proxyToFakeFetch(fakeFetch, 'https', req, res).catch(() =>
+          handleAsyncServerError(res)
+        );
       }
     );
     await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
@@ -411,12 +497,14 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
         res.end('pong-pinned');
         return;
       }
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         if (!res.writableEnded) {
           res.statusCode = 200;
           res.end('{}');
         }
       }, 1500);
+      timer.unref();
+      req.on('close', () => clearTimeout(timer));
     });
     await new Promise<void>((resolve) => slowSrv.listen(0, '127.0.0.1', resolve));
     const port = (slowSrv.address() as net.AddressInfo).port;
@@ -512,17 +600,73 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
       const metricsText = await metricsRes.text();
       expect(metricsText).toContain('npm_certificate_expiry_timestamp_seconds');
       expect(metricsText).toContain('app.example.com');
+
+      // JSON-RPC batch request over live Streamable HTTP server executes both calls
+      const batchRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify([
+          {
+            jsonrpc: '2.0',
+            id: 501,
+            method: 'tools/call',
+            params: { name: 'npm_list_instances', arguments: {} },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 502,
+            method: 'tools/call',
+            params: { name: 'npm_get_hosts_report', arguments: {} },
+          },
+        ]),
+      });
+      expect(batchRes.status).toBe(200);
+      const batchText = await batchRes.text();
+      expect(batchText).toContain('"id":501');
+      expect(batchText).toContain('"id":502');
     } finally {
       await client.close();
       await running.close();
       await npmSrv.close();
     }
+
+    // Real HTTP circuit-breaker open -> half-open -> closed recovery against local server
+    let clock = 10_000;
+    const flakySrv = await startToggleableFlakyNpmServer(new FakeNpmServer());
+    const breaker = new InstanceCircuitBreaker({
+      failureThreshold: 3,
+      resetTimeoutMs: 5_000,
+      now: () => clock,
+    });
+    const cbClient = new NpmClient(
+      makeRealInstance({ url: `http://127.0.0.1:${flakySrv.port}`, timeoutMs: 2000 }),
+      { circuitBreaker: breaker, now: () => clock }
+    );
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        await expect(cbClient.getVersion()).rejects.toThrow();
+      }
+      expect(breaker.getState()).toBe('OPEN');
+      await expect(cbClient.getVersion()).rejects.toThrow(/Circuit breaker OPEN/);
+
+      flakySrv.setFailMode(false);
+      clock += 6_000;
+      expect(breaker.getState()).toBe('HALF_OPEN');
+      expect(await cbClient.getVersion()).toEqual({ major: 2, minor: 17, revision: 1 });
+      expect(breaker.getState()).toBe('CLOSED');
+    } finally {
+      await cbClient.close();
+      await flakySrv.close();
+    }
   });
 
-  it('REQ-038 validates Trimodal L13 audit fixtures (Virgin empty, Nominal hardened, Degraded insecure)', () => {
+  it('REQ-038 validates Trimodal L13 audit fixtures (Virgin empty, Nominal hardened, Degraded insecure) directly and via CLI export-compliance --from-snapshot', () => {
     const nowMs = Date.parse('2026-12-22T00:00:00.000Z');
-    const virgin = evaluateAuditSnapshot({
-      instanceId: 'virgin',
+    const virginFixture = {
       version: { major: 2, minor: 17, revision: 1 },
       proxyHosts: [],
       redirectionHosts: [],
@@ -531,13 +675,8 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
       certificates: [],
       accessLists: [],
       settings: [{ id: 'default-site', value: '404' }],
-      nowMs,
-    });
-    expect(virgin.totalChecks).toBe(21);
-    expect(virgin.failedChecks).toBe(0);
-
-    const nominal = evaluateAuditSnapshot({
-      instanceId: 'nominal',
+    };
+    const nominalFixture = {
       version: { major: 2, minor: 17, revision: 1 },
       proxyHosts: [
         {
@@ -558,7 +697,7 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
       ],
       deadHosts: [{ id: 1, enabled: true, certificate_id: 1 }],
       streams: [{ id: 1, enabled: true, certificate_id: 1 }],
-      certificates: [{ id: 1, expires_on: '2027-06-01T00:00:00.000Z' }],
+      certificates: [{ id: 1, expires_on: '2099-06-01T00:00:00.000Z' }],
       accessLists: [
         {
           id: 1,
@@ -568,13 +707,8 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
         },
       ],
       settings: [{ id: 'default-site', value: '404' }],
-      nowMs,
-    });
-    expect(nominal.totalChecks).toBe(21);
-    expect(nominal.failedChecks).toBe(0);
-
-    const degraded = evaluateAuditSnapshot({
-      instanceId: 'degraded',
+    };
+    const degradedFixture = {
       version: { major: 2, minor: 11, revision: 3 },
       proxyHosts: [{ id: 1, enabled: true, certificate_id: 0, ssl_forced: false }],
       redirectionHosts: [],
@@ -583,9 +717,56 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
       certificates: [{ id: 1, expires_on: '2025-01-01T00:00:00.000Z' }],
       accessLists: [{ id: 1, clients: [{ address: 'all', directive: 'allow' }] }],
       settings: [{ id: 'default-site', value: 'congratulations' }],
-      nowMs,
-    });
+    };
+
+    const virgin = evaluateAuditSnapshot({ instanceId: 'virgin', ...virginFixture, nowMs });
+    expect(virgin.totalChecks).toBe(21);
+    expect(virgin.failedChecks).toBe(0);
+
+    const nominal = evaluateAuditSnapshot({ instanceId: 'nominal', ...nominalFixture, nowMs });
+    expect(nominal.totalChecks).toBe(21);
+    expect(nominal.failedChecks).toBe(0);
+
+    const degraded = evaluateAuditSnapshot({ instanceId: 'degraded', ...degradedFixture, nowMs });
     expect(degraded.summary.CRITICAL).toBeGreaterThanOrEqual(1);
     expect(degraded.results.find((c) => c.id === 'NPM-SEC-021')?.status).toBe('FAIL');
+
+    // Run all 3 Trimodal L13 fixtures through real CLI export-compliance --from-snapshot
+    const trimodalDir = makeTempDir('mcp-npm-l13-');
+    const sarifOutDir = path.join(trimodalDir, 'sarif');
+    for (const [name, fixture, expectZero] of [
+      ['virgin', virginFixture, true],
+      ['nominal', nominalFixture, true],
+      ['degraded', degradedFixture, false],
+    ] as const) {
+      const snapFile = path.join(trimodalDir, `${name}.json`);
+      fs.writeFileSync(snapFile, JSON.stringify(fixture), { mode: 0o600 });
+      const raw = execFileSync(
+        process.execPath,
+        [
+          DIST_CLI,
+          'export-compliance',
+          '--output-dir',
+          sarifOutDir,
+          '--from-snapshot',
+          snapFile,
+          '--instance',
+          name,
+        ],
+        { encoding: 'utf8' }
+      );
+      const parsed = JSON.parse(raw) as { sarifPath: string; findingCount: number };
+      expect(fs.statSync(parsed.sarifPath).mode & 0o777).toBe(0o600);
+      const sarifDoc = JSON.parse(fs.readFileSync(parsed.sarifPath, 'utf8')) as {
+        runs: Array<{ results: Array<{ ruleId: string; level: string }> }>;
+      };
+      if (expectZero) {
+        expect(parsed.findingCount).toBe(0);
+        expect(sarifDoc.runs[0]!.results).toHaveLength(0);
+      } else {
+        expect(parsed.findingCount).toBeGreaterThan(0);
+        expect(sarifDoc.runs[0]!.results.some((r) => r.ruleId === 'NPM-SEC-021')).toBe(true);
+      }
+    }
   });
 });

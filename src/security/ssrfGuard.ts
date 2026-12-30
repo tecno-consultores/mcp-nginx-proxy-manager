@@ -28,6 +28,7 @@ export interface DnsAddressRecord {
 }
 
 export type DnsLookupAllFn = (hostname: string) => Promise<readonly DnsAddressRecord[]>;
+export type PinnedDispatcherFactory = (records: readonly DnsAddressRecord[]) => Dispatcher;
 
 export interface ExternalFetchOptions {
   readonly timeoutMs?: number;
@@ -37,6 +38,7 @@ export interface ExternalFetchOptions {
   readonly allowedRedirectValidator?: (rawUrl: string) => URL;
   readonly fetchFn?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupAllFn | undefined;
+  readonly dispatcherFactory?: PinnedDispatcherFactory | undefined;
 }
 
 export interface ExternalFetchResponse {
@@ -218,25 +220,34 @@ function toLookupEntries(records: readonly DnsAddressRecord[]): dns.LookupAddres
   }));
 }
 
-export function createPinnedDnsAgent(records: readonly DnsAddressRecord[]): Dispatcher {
+export function createPinnedLookup(records: readonly DnsAddressRecord[]): net.LookupFunction {
   const entries = toLookupEntries(records);
   const first = entries[0]!;
+  return (_host, opts, cb) => {
+    if (opts.all) {
+      cb(null, entries);
+      return;
+    }
+    cb(null, first.address, first.family);
+  };
+}
+
+export function createPinnedDnsAgent(records: readonly DnsAddressRecord[]): Dispatcher {
   return new Agent({
     connect: {
-      lookup: (_host, opts, cb) => {
-        if (opts.all) {
-          cb(null, entries);
-          return;
-        }
-        cb(null, first.address, first.family);
-      },
+      lookup: createPinnedLookup(records),
     },
   });
 }
 
-function assertContentLengthWithinCap(response: Response, maxBytes: number): void {
+async function cancelBodyQuietly(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
+
+async function assertContentLengthWithinCap(response: Response, maxBytes: number): Promise<void> {
   const contentLen = Number(response.headers.get('content-length') ?? '0');
   if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    await cancelBodyQuietly(response);
     throw new NpmTransportError(`Response exceeded ${maxBytes} bytes.`, 'RESPONSE_TOO_LARGE');
   }
 }
@@ -262,7 +273,7 @@ async function collectBoundedChunks(
 }
 
 async function readBoundedBody(response: Response, maxBytes: number): Promise<string> {
-  assertContentLengthWithinCap(response, maxBytes);
+  await assertContentLengthWithinCap(response, maxBytes);
   if (!response.body) {
     return '';
   }
@@ -290,6 +301,7 @@ interface FetchLoopContext {
   readonly maxBytes: number;
   readonly customFetchFn?: typeof fetch;
   readonly lookupFn: DnsLookupAllFn;
+  readonly dispatcherFactory: PinnedDispatcherFactory;
   readonly allowedRedirectValidator?: (rawUrl: string) => URL;
 }
 
@@ -301,15 +313,22 @@ function resolveFetchLimits(options: ExternalFetchOptions) {
   };
 }
 
-function buildFetchLoopContext(initialUrl: URL, options: ExternalFetchOptions): FetchLoopContext {
+function resolveOptionalHooks(options: ExternalFetchOptions) {
   return {
-    ...resolveFetchLimits(options),
-    url: initialUrl,
-    lookupFn: options.dnsLookupFn ?? defaultDnsLookup,
     ...(options.fetchFn ? { customFetchFn: options.fetchFn } : {}),
     ...(options.allowedRedirectValidator
       ? { allowedRedirectValidator: options.allowedRedirectValidator }
       : {}),
+  };
+}
+
+function buildFetchLoopContext(initialUrl: URL, options: ExternalFetchOptions): FetchLoopContext {
+  return {
+    ...resolveFetchLimits(options),
+    ...resolveOptionalHooks(options),
+    url: initialUrl,
+    lookupFn: options.dnsLookupFn ?? defaultDnsLookup,
+    dispatcherFactory: options.dispatcherFactory ?? createPinnedDnsAgent,
   };
 }
 
@@ -326,54 +345,105 @@ export async function safeExternalFetch(
   return executeExternalLoop(buildFetchLoopContext(initialUrl, options));
 }
 
+interface OpenFetchResult {
+  readonly response: Response;
+  readonly dispatcher: Dispatcher | undefined;
+}
+
 async function performPinnedExternalGet(
   ctx: FetchLoopContext,
   records: readonly DnsAddressRecord[]
-): Promise<Response> {
+): Promise<OpenFetchResult> {
   const headers = {
     'User-Agent': DEFAULT_USER_AGENT,
     Accept: 'text/html,application/xml,application/json',
   };
   if (ctx.customFetchFn) {
-    return ctx.customFetchFn(ctx.url, {
+    const response = await ctx.customFetchFn(ctx.url, {
       method: 'GET',
       headers,
       redirect: 'manual',
       signal: AbortSignal.timeout(ctx.timeoutMs),
     });
+    return { response, dispatcher: undefined };
   }
-  const dispatcher = createPinnedDnsAgent(records);
+  const dispatcher = ctx.dispatcherFactory(records);
   try {
-    return await undiciFetch(ctx.url, {
+    const response = await undiciFetch(ctx.url, {
       method: 'GET',
       headers,
       redirect: 'manual',
       signal: AbortSignal.timeout(ctx.timeoutMs),
       dispatcher,
     });
+    return { response, dispatcher };
+  } catch (err) {
+    await dispatcher.destroy().catch(() => undefined);
+    throw err;
+  }
+}
+
+async function closeDispatcherSafely(
+  dispatcher: Dispatcher | undefined,
+  failed: boolean
+): Promise<void> {
+  if (!dispatcher) {
+    return;
+  }
+  if (failed) {
+    await dispatcher.destroy().catch(() => undefined);
+    return;
+  }
+  await dispatcher.close();
+}
+
+type HopOutcome =
+  | { readonly kind: 'final'; readonly result: ExternalFetchResponse }
+  | { readonly kind: 'redirect'; readonly nextUrl: URL };
+
+function resolveValidatedRedirectUrl(ctx: FetchLoopContext, response: Response): URL {
+  if (ctx.redirectsLeft <= 0) {
+    throw new NpmSecurityError('External redirect limit exceeded.', 'SSRF_BLOCKED');
+  }
+  return resolveNextRedirect(ctx.url, response, ctx.allowedRedirectValidator);
+}
+
+async function consumeHopResponse(ctx: FetchLoopContext, response: Response): Promise<HopOutcome> {
+  if (REDIRECT_CODES.has(response.status)) {
+    await cancelBodyQuietly(response);
+    return { kind: 'redirect', nextUrl: resolveValidatedRedirectUrl(ctx, response) };
+  }
+  const body = await readBoundedBody(response, ctx.maxBytes);
+  return { kind: 'final', result: { status: response.status, url: ctx.url.toString(), body } };
+}
+
+async function consumeWithDispatcherCleanup(
+  ctx: FetchLoopContext,
+  response: Response,
+  dispatcher: Dispatcher | undefined
+): Promise<HopOutcome> {
+  let failed = false;
+  try {
+    return await consumeHopResponse(ctx, response);
+  } catch (err) {
+    failed = true;
+    await cancelBodyQuietly(response);
+    throw err;
   } finally {
-    await dispatcher.close();
+    await closeDispatcherSafely(dispatcher, failed);
   }
 }
 
 async function executeExternalLoop(ctx: FetchLoopContext): Promise<ExternalFetchResponse> {
   const records = await resolvePublicDns(ctx.url.hostname, ctx.lookupFn);
-  const response = await performPinnedExternalGet(ctx, records);
-  if (REDIRECT_CODES.has(response.status)) {
-    return followValidatedRedirect(ctx, response);
+  const { response, dispatcher } = await performPinnedExternalGet(ctx, records);
+  const outcome = await consumeWithDispatcherCleanup(ctx, response, dispatcher);
+  if (outcome.kind === 'redirect') {
+    return executeExternalLoop({
+      ...ctx,
+      url: outcome.nextUrl,
+      redirectsLeft: ctx.redirectsLeft - 1,
+    });
   }
-  const body = await readBoundedBody(response, ctx.maxBytes);
-  return { status: response.status, url: ctx.url.toString(), body };
-}
-
-async function followValidatedRedirect(
-  ctx: FetchLoopContext,
-  response: Response
-): Promise<ExternalFetchResponse> {
-  await response.body?.cancel().catch(() => undefined);
-  if (ctx.redirectsLeft <= 0) {
-    throw new NpmSecurityError('External redirect limit exceeded.', 'SSRF_BLOCKED');
-  }
-  const nextUrl = resolveNextRedirect(ctx.url, response, ctx.allowedRedirectValidator);
-  return executeExternalLoop({ ...ctx, url: nextUrl, redirectsLeft: ctx.redirectsLeft - 1 });
+  return outcome.result;
 }

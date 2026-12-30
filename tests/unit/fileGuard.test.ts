@@ -145,12 +145,48 @@ describe('REQ-002 & REQ-031: Secure File Guard (0600, Anti-Symlink, NPM_OUTPUT_D
       /must not be empty/
     );
 
-    // Symlink inside base or symlink base itself refused
+    // Null-byte path rejected
+    expect(() =>
+      resolveConfinedOutputPath({ outputDir: outDir, requestedPath: 'bad\0.json' })
+    ).toThrow(/must not be empty/);
+
+    // Symlink inside base, intermediate symlink subdir, dangling symlink & symlink base itself refused
     const symOut = path.join(root, 'sym-out');
     fs.symlinkSync(outDir, symOut);
     expect(() => resolveConfinedOutputPath({ outputDir: symOut, requestedPath: 'a.json' })).toThrow(
       /Refusing symlink/
     );
+
+    const danglingOutDir = path.join(root, 'dangling-out');
+    fs.symlinkSync(path.join(root, 'nonexistent-target-dir'), danglingOutDir);
+    expect(() =>
+      resolveConfinedOutputPath({
+        outputDir: danglingOutDir,
+        requestedPath: 'a.json',
+        createBase: true,
+      })
+    ).toThrow(/Refusing symlink/);
+
+    const danglingLeaf = path.join(outDir, 'dangling.json');
+    fs.symlinkSync(path.join(root, 'does-not-exist.json'), danglingLeaf);
+    expect(() =>
+      resolveConfinedOutputPath({ outputDir: outDir, requestedPath: 'dangling.json' })
+    ).toThrow(/Refusing symlink/);
+
+    const realSubOut = path.join(root, 'external-sub');
+    fs.mkdirSync(realSubOut);
+    const interSym = path.join(outDir, 'link-sub');
+    fs.symlinkSync(realSubOut, interSym);
+    expect(() =>
+      resolveConfinedOutputPath({ outputDir: outDir, requestedPath: 'link-sub/escaped.json' })
+    ).toThrow(/Refusing symlink/);
+
+    // Non-ENOENT errno (ENOTDIR when traversing through regular file) propagates cleanly
+    const regFileInOut = path.join(outDir, 'not-a-dir');
+    fs.writeFileSync(regFileInOut, 'data', { mode: 0o600 });
+    expect(() =>
+      resolveConfinedOutputPath({ outputDir: outDir, requestedPath: 'not-a-dir/child.json' })
+    ).toThrow();
 
     // Atomic 0600 text & binary writes
     const textDest = path.join(outDir, 'nested', 'data.json');

@@ -48,7 +48,7 @@ Hermano arquitectónico de [`@sinfallas/mcp-mikrotik-rest`](https://github.com/t
 ## Gobernanza, Arquitectura y Verificación
 
 - **Arquitectura FINOS CALM:** [architecture/mcp-nginx-proxy-manager.calm.json](architecture/mcp-nginx-proxy-manager.calm.json)
-- **Especificaciones EARS:** [Oleada 1](docs/specs/features/v010-foundation-security-and-client.spec.md) · [Oleada 2](docs/specs/features/v020-guardrails-tools-docs-and-secops.spec.md) · [Oleada 3](docs/specs/features/v030-http-transport-cli-and-release.spec.md) · [Oleada 4](docs/specs/features/v110-update-check-and-upgrade.spec.md) · [Oleada 5 (`v1.2.0`)](docs/specs/features/v120-security-hardening-runtime-and-real-tests.spec.md)
+- **Especificaciones EARS:** [Oleada 1](docs/specs/features/v010-foundation-security-and-client.spec.md) · [Oleada 2](docs/specs/features/v020-guardrails-tools-docs-and-secops.spec.md) · [Oleada 3](docs/specs/features/v030-http-transport-cli-and-release.spec.md) · [Oleada 4](docs/specs/features/v110-doctor-update-check-and-upgrade.spec.md) · [Oleada 5 (`v1.2.0`)](docs/specs/features/v120-security-hardening-runtime-and-real-tests.spec.md)
 - **Seguridad:** [SECURITY.es.md](SECURITY.es.md) · **Pruebas:** [TESTING.es.md](TESTING.es.md) · **Hoja de Ruta:** [ROADMAP.es.md](ROADMAP.es.md) · **Cambios:** [CHANGELOG.es.md](CHANGELOG.es.md)
 
 ## Licencia

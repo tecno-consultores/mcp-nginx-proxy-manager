@@ -396,6 +396,67 @@ describe('REQ-029 & REQ-037: Assisted upgrade command (npx cache pruning, pure J
     expect(await runCliAsync(['upgrade', '--offline'], symParentIo.io)).toBe(EXIT_SECURITY);
     expect(symParentIo.err.join('\n')).toContain('SYMLINK_BLOCKED');
 
+    // Deep ancestor symlink in NPM_CONFIG_CACHE (tmp/symlink_dir/sub) is blocked fail-closed
+    const ancestorBase = makeTempDir('mcp-npm-anc-');
+    const symAncestor = path.join(ancestorBase, 'symlink_dir');
+    fs.symlinkSync(outsideDir, symAncestor);
+    const ancIo = createIo({
+      env: { NPM_OFFLINE: 'true', NPM_CONFIG_CACHE: path.join(symAncestor, 'sub') },
+      deps: { homeDir: ancestorBase },
+    });
+    expect(await runCliAsync(['upgrade', '--offline'], ancIo.io)).toBe(EXIT_SECURITY);
+    expect(ancIo.err.join('\n')).toContain('SYMLINK_BLOCKED');
+
+    // Dangling npxRoot symlink is detected by lstatSync and blocked fail-closed
+    const danglingHome = makeTempDir('mcp-npm-dangroot-');
+    fs.mkdirSync(path.join(danglingHome, '.npm'), { recursive: true });
+    fs.symlinkSync(
+      path.join(danglingHome, 'missing-target'),
+      path.join(danglingHome, '.npm', '_npx')
+    );
+    const danglingIo = createIo({
+      env: { NPM_OFFLINE: 'true' },
+      deps: { homeDir: danglingHome },
+    });
+    expect(await runCliAsync(['upgrade', '--offline'], danglingIo.io)).toBe(EXIT_SECURITY);
+    expect(danglingIo.err.join('\n')).toContain('SYMLINK_BLOCKED');
+
+    // Broken/dangling .bin/mcp-nginx-proxy-manager symlink in shared hash dir is still pruned
+    const brokenBinHome = makeTempDir('mcp-npm-brokenbin-');
+    const brokenNpxRoot = path.join(brokenBinHome, '.npm', '_npx');
+    const brokenHash = path.join(brokenNpxRoot, 'hash-broken-bin');
+    const brokenPkg = path.join(brokenHash, 'node_modules', ...PACKAGE_NAME.split('/'));
+    const brokenBinDir = path.join(brokenHash, 'node_modules', '.bin');
+    fs.mkdirSync(brokenPkg, { recursive: true });
+    fs.mkdirSync(brokenBinDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(brokenHash, 'package.json'),
+      JSON.stringify({ dependencies: { [PACKAGE_NAME]: '^1.0.0', other: '^1.0.0' } })
+    );
+    const brokenBinPath = path.join(brokenBinDir, 'mcp-nginx-proxy-manager');
+    fs.symlinkSync(path.join(brokenPkg, 'deleted-cli.js'), brokenBinPath);
+    const brokenBinIo = createIo({
+      env: { NPM_OFFLINE: 'true' },
+      deps: { homeDir: brokenBinHome },
+    });
+    expect(await runCliAsync(['upgrade', '--offline', '--json'], brokenBinIo.io)).toBe(EXIT_OK);
+    const brokenReport = JSON.parse(brokenBinIo.out.join('\n')) as {
+      targeted_paths: string[];
+      removed_paths: string[];
+    };
+    expect(brokenReport.targeted_paths).toContain(brokenBinPath);
+    expect(brokenReport.removed_paths).toContain(brokenBinPath);
+    expect(() => fs.lstatSync(brokenBinPath)).toThrow();
+
+    // Non-ENOENT lstat error (ENOTDIR when cache path is a regular file) propagates fail-closed
+    const fileAsCache = path.join(danglingHome, 'not-a-dir-cache');
+    fs.writeFileSync(fileAsCache, 'plain-file');
+    const enotdirIo = createIo({
+      env: { NPM_OFFLINE: 'true', NPM_CONFIG_CACHE: fileAsCache },
+      deps: { homeDir: danglingHome },
+    });
+    expect(await runCliAsync(['upgrade', '--offline'], enotdirIo.io)).toBe(1);
+
     // Direct runUpgradeCommandAsync error fallback + boundary escape + unavailable registry
     const directOut: string[] = [];
     const directErr: string[] = [];

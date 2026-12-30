@@ -6,6 +6,16 @@
 LC_ALL=C
 set -euo pipefail
 
+if [[ "${EUID}" -eq 0 ]] && [ ! -f /.dockerenv ]; then
+  echo "ERROR: Do not run this script as root on the host." >&2
+  exit 1
+fi
+
+if [[ "$#" -gt 1 ]]; then
+  echo "ERROR: Unexpected extra argument '$2'." >&2
+  exit 2
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${MCP_NPM_REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 NODE_IMAGE="sinfallas/base-node-ionic:26@sha256:6f47c02a88b79e8123ee461b2098fedc553ab253df81e13f9bb9a21e5a6b2a77"
@@ -88,11 +98,113 @@ run_pack() {
       NPM_PASSWORD="${SMOKE_PW}" \
       MCP_HTTP_TOKEN="${SMOKE_TOK}" \
       "$TMP_DIR/bin/mcp-nginx-proxy-manager" serve --http --check >/dev/null
+    cat <<\STDIO_EOF > "$TMP_DIR/stdio-smoke.cjs"
+const { spawn } = require("node:child_process");
+const bin = process.env.SMOKE_BIN;
+const cwd = process.env.SMOKE_CWD;
+const child = spawn(bin, ["serve", "--stdio"], {
+  cwd,
+  env: {
+    PATH: process.env.PATH,
+    HOME: cwd,
+    NPM_URL: process.env.NPM_URL,
+    NPM_EMAIL: process.env.NPM_EMAIL,
+    NPM_PASSWORD: process.env.NPM_PASSWORD,
+    NPM_OFFLINE: "true",
+  },
+  stdio: ["pipe", "pipe", "pipe"],
+});
+let buf = "";
+let stderr = "";
+let initOk = false;
+let toolsOk = false;
+const timer = setTimeout(() => {
+  child.kill("SIGKILL");
+  console.error("STDIO smoke timed out. stderr:", stderr);
+  process.exit(1);
+}, 10000);
+child.on("error", (err) => {
+  clearTimeout(timer);
+  console.error("STDIO smoke spawn error:", err);
+  process.exit(1);
+});
+child.stderr.on("data", (chunk) => {
+  stderr += chunk.toString("utf8");
+});
+child.stdout.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch (err) {
+      clearTimeout(timer);
+      child.kill("SIGKILL");
+      console.error("Non-JSON stdout from stdio server:", trimmed, err);
+      process.exit(1);
+    }
+    if (
+      msg.id === 1 &&
+      msg.result &&
+      msg.result.serverInfo &&
+      msg.result.serverInfo.name === "@sinfallas/mcp-nginx-proxy-manager"
+    ) {
+      initOk = true;
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n"
+      );
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n"
+      );
+    } else if (
+      msg.id === 2 &&
+      msg.result &&
+      Array.isArray(msg.result.tools) &&
+      msg.result.tools.length === 24
+    ) {
+      toolsOk = true;
+      clearTimeout(timer);
+      child.stdin.end();
+      child.kill("SIGTERM");
+    }
+  }
+});
+child.on("exit", (code, signal) => {
+  clearTimeout(timer);
+  if (!initOk || !toolsOk || code !== 0 || signal !== null) {
+    console.error("STDIO smoke failed:", { initOk, toolsOk, code, signal, stderr });
+    process.exit(1);
+  }
+  console.log("PROD_STDIO_SMOKE_OK (initialize + tools/list=24, clean SIGTERM exit=0)");
+});
+child.stdin.write(
+  JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "prod-pack-smoke", version: "1.0.0" },
+    },
+  }) + "\n"
+);
+STDIO_EOF
+    SMOKE_BIN="$TMP_DIR/bin/mcp-nginx-proxy-manager" \
+      SMOKE_CWD="$TMP_DIR" \
+      NPM_URL="http://127.0.0.1:81" \
+      NPM_EMAIL="smoke@example.com" \
+      NPM_PASSWORD="${SMOKE_PW}" \
+      node "$TMP_DIR/stdio-smoke.cjs"
   '
 }
 
 run_docker_smoke() (
-  local img ctr uid status i smoke_pw smoke_tok
+  local img ctr uid status i smoke_pw smoke_tok exit_code
   img="mcp-npm-smoke:$$"
   ctr="mcp-npm-smoke-ctr-$$"
   smoke_pw="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -113,7 +225,7 @@ run_docker_smoke() (
   fi
   echo "▶ [QA-11X] Verified non-root runtime UID=${uid}."
 
-  docker run -d --rm --restart=no \
+  docker run -d --restart=no \
     --name "${ctr}" \
     --read-only \
     --tmpfs /tmp:rw,noexec,nosuid,size=64m \
@@ -155,7 +267,13 @@ run_docker_smoke() (
   '
 
   docker stop -t 5 "${ctr}" >/dev/null
-  echo "✅ [QA-11X] Docker runtime smoke test PASSED (non-root UID=${uid}, HEALTHCHECK healthy, 401/403 enforced, clean SIGTERM)."
+  exit_code="$(docker inspect --format '{{.State.ExitCode}}' "${ctr}")"
+  if [[ "${exit_code}" != "0" ]]; then
+    echo "ERROR: Expected clean SIGTERM exit code 0, got ${exit_code}." >&2
+    docker logs "${ctr}" >&2 || true
+    exit 1
+  fi
+  echo "✅ [QA-11X] Docker runtime smoke test PASSED (non-root UID=${uid}, HEALTHCHECK healthy, 401/403 enforced, clean SIGTERM exit=${exit_code})."
 )
 
 CMD="${1:-all}"
@@ -165,12 +283,13 @@ case "${CMD}" in
   build) run_qa_offline pnpm run build ;;
   typecheck) run_qa_offline pnpm run typecheck ;;
   lint)
-    run_qa_offline sh -c "pnpm run typecheck && pnpm run lint"
+    run_qa_offline sh -c "pnpm run typecheck && pnpm run lint && pnpm run format:check"
     bash "${REPO_ROOT}/scripts/verificar-secretos.sh"
     ;;
   format) run_qa_offline pnpm run format:check ;;
-  format:write) run_qa_offline pnpm run format ;;
+  format-write | format:write) run_qa_offline pnpm run format ;;
   unit) run_qa_offline pnpm run test:unit ;;
+  chaos) run_qa_offline sh -c "pnpm run build && pnpm exec vitest run tests/integration/chaosFaults.test.ts" ;;
   bats) run_bats ;;
   mutation)
     run_qa_offline sh -c 'if ! command -v ps >/dev/null 2>&1; then mkdir -p /tmp/bin && printf "%s\n" "#!/bin/sh" "ppid=\"\"; while [ \$# -gt 0 ]; do if [ \"\$1\" = \"--ppid\" ] && [ -n \"\$2\" ]; then ppid=\"\$2\"; shift 2; continue; fi; shift; done" "[ -z \"\$ppid\" ] && exit 1; found=0" "for f in /proc/[0-9]*/stat; do [ -r \"\$f\" ] || continue; line=\$(cat \"\$f\" 2>/dev/null) || continue; rest=\${line##*) }; set -- \$rest; if [ \"\$2\" = \"\$ppid\" ]; then pid=\${f#/proc/}; echo \"\${pid%/stat}\"; found=1; fi; done" "[ \"\$found\" -eq 1 ] && exit 0 || exit 1" > /tmp/bin/ps && chmod +x /tmp/bin/ps && export PATH="/tmp/bin:$PATH"; fi && pnpm run test:mutation'
@@ -185,13 +304,13 @@ case "${CMD}" in
   integration) bash "${REPO_ROOT}/scripts/test-live-npm-docker.sh" ;;
   clean) bash "${REPO_ROOT}/scripts/limpieza.sh" ;;
   all)
-    run_qa_offline sh -c "pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test:unit"
+    run_qa_offline sh -c "pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test:unit && pnpm exec vitest run tests/integration/chaosFaults.test.ts"
     bash "${REPO_ROOT}/scripts/verificar-secretos.sh"
     run_bats
     run_pack
     ;;
   -h | --help)
-    echo "Usage: ./scripts/qa.sh [lock|install|build|typecheck|lint|format|format:write|unit|bats|mutation|security|pack|docker-smoke|integration|clean|all]"
+    echo "Usage: ./scripts/qa.sh [lock|install|build|typecheck|lint|format|format-write|unit|chaos|bats|mutation|security|pack|docker-smoke|integration|clean|all]"
     ;;
   *)
     echo "ERROR: Unknown target '${CMD}'" >&2

@@ -80,6 +80,12 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
     expect(isIpInCidr('127.0.0.1', '0.0.0.0/0')).toBe(true);
     expect(isIpInCidr('::ffff:10.0.0.5', '10.0.0.0/8')).toBe(true);
     expect(isIpInCidr('::ffff:0a00:0005', '10.0.0.0/8')).toBe(true);
+    expect(isIpInCidr('10.1.2.3', '::ffff:10.0.0.0/104')).toBe(true);
+    expect(isIpInCidr('::ffff:10.1.2.3', '::ffff:10.0.0.0/104')).toBe(true);
+    expect(isIpInCidr('11.0.0.1', '::ffff:10.0.0.0/104')).toBe(false);
+    expect(isIpInCidr('10.1.2.3', '::ffff:0.0.0.0/96')).toBe(true);
+    expect(isIpInCidr('10.1.2.3', '::ffff:10.1.2.3')).toBe(true);
+    expect(isIpInCidr('10.1.2.3', '::ffff:10.1.2.4')).toBe(false);
     expect(isIpInCidr('::1', '::1/128')).toBe(true);
     expect(isIpInCidr('::1', '::1')).toBe(true);
     expect(isIpInCidr('fd12:3456::1', 'fc00::/7')).toBe(true);
@@ -87,8 +93,17 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
     expect(isIpInCidr('2001:db8::1', '::/0')).toBe(true);
     expect(isIpInCidr('2001:0db8:0000:0000:0000:0000:0000:0001', '2001:db8::/32')).toBe(true);
 
-    // Invalid / mismatched inputs fail closed
+    // Invalid / mismatched / trailing-slash / malformed IPv4-mapped CIDR inputs fail closed
     expect(isIpInCidr('127.0.0.1', '')).toBe(false);
+    expect(isIpInCidr('127.0.0.1', '10.0.0.1/')).toBe(false);
+    expect(isIpInCidr('10.0.0.1', '10.0.0.1/')).toBe(false);
+    expect(isIpInCidr('10.0.0.1', '10.0.0.1/ ')).toBe(false);
+    expect(isIpInCidr('10.0.0.1', '10.0.0.1/abc')).toBe(false);
+    expect(isIpInCidr('::1', '::1/')).toBe(false);
+    expect(isIpInCidr('10.1.2.3', '::ffff:10.0.0.0/16')).toBe(false);
+    expect(isIpInCidr('10.1.2.3', '::ffff:10.0.0.0/95')).toBe(false);
+    expect(isIpInCidr('10.1.2.3', '::ffff:10.0.0.0/129')).toBe(false);
+    expect(isIpInCidr('10.1.2.3', '::ffff:10.0.0.0/')).toBe(false);
     expect(isIpInCidr('127.0.0.1', '10.0.0.0/8/16')).toBe(false);
     expect(isIpInCidr('127.0.0.1', '::1/128')).toBe(false);
     expect(isIpInCidr('127.0.0.1', '10.0.0.0/33')).toBe(false);
@@ -212,6 +227,12 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
       ec.privateKey,
       'ES256'
     );
+    const badIss = signJwt(
+      { alg: 'ES256' },
+      { ...basePayload, iss: 'https://rogue-idp.example.com' },
+      ec.privateKey,
+      'ES256'
+    );
 
     const cfg = {
       publicKeyPem: ecPubPem,
@@ -236,9 +257,40 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
       missingPrincipal,
       badRole,
       badAud,
+      badIss,
     ]) {
       expect(verifyPemJwt(bad, cfg)).toBeNull();
     }
+
+    // Exact +/-30s JWT_SKEW_SECONDS boundaries for exp and nbf
+    const expAtBoundary = signJwt(
+      { alg: 'ES256' },
+      { ...basePayload, exp: now - 30, nbf: now },
+      ec.privateKey,
+      'ES256'
+    );
+    const expPastBoundary = signJwt(
+      { alg: 'ES256' },
+      { ...basePayload, exp: now - 31, nbf: now },
+      ec.privateKey,
+      'ES256'
+    );
+    const nbfAtBoundary = signJwt(
+      { alg: 'ES256' },
+      { ...basePayload, nbf: now + 30, exp: now + 300 },
+      ec.privateKey,
+      'ES256'
+    );
+    const nbfPastBoundary = signJwt(
+      { alg: 'ES256' },
+      { ...basePayload, nbf: now + 31, exp: now + 300 },
+      ec.privateKey,
+      'ES256'
+    );
+    expect(verifyPemJwt(expAtBoundary, cfg)?.principalId).toBe('alice@example.com');
+    expect(verifyPemJwt(expPastBoundary, cfg)).toBeNull();
+    expect(verifyPemJwt(nbfAtBoundary, cfg)?.principalId).toBe('alice@example.com');
+    expect(verifyPemJwt(nbfPastBoundary, cfg)).toBeNull();
   });
 
   it('REQ-021, REQ-033 & REQ-034 enforces fail-closed prepareHttpAuthConfig, static Bearer default viewer/sre-ro, 0600 RBAC YAML & JWT', () => {
@@ -421,9 +473,82 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
     );
     expect(authenticateHttpRequest(`Bearer ${badRoleJwt}`, jwtCfg)).toBeNull();
     expect(authenticateHttpRequest(`Bearer ${badScopeJwt}`, jwtCfg)).toBeNull();
+
+    // Partial JWT config must fail closed with NpmConfigError
+    expect(() => assertHttpAuthConfigured({ jwtPubkeyFile: pemPath })).toThrow(NpmConfigError);
+    expect(() =>
+      assertHttpAuthConfigured({ jwtPubkeyFile: pemPath, jwtIssuer: 'https://idp.example.com' })
+    ).toThrow(NpmConfigError);
+    expect(() =>
+      assertHttpAuthConfigured({ bearerToken: strongToken, jwtAudience: 'mcp-npm' })
+    ).toThrow(NpmConfigError);
+
+    // Custom RBAC YAML scopes override + <32-char token_env rejection + NO MCP_HTTP_STATIC_PROFILE escalation to RBAC/JWT!
+    const customRbacPath = path.join(dir, 'custom-rbac.yaml');
+    fs.writeFileSync(
+      customRbacPath,
+      [
+        'tokens:',
+        '  - principal_id: scoped-auditor',
+        '    token_env: SCOPED_AUD_TOKEN',
+        '    role: viewer',
+        '    scopes:',
+        '      - npm:read',
+        '      - npm:audit',
+        '  - principal_id: short-env-user',
+        '    token_env: SHORT_ENV_TOKEN',
+        '    role: admin',
+      ].join('\n'),
+      { mode: 0o600 }
+    );
+    const audToken = 'k'.repeat(40);
+    const mixedAuthCfg = prepareHttpAuthConfig({
+      bearerToken: strongToken,
+      defaultRole: 'admin',
+      defaultToolsetProfile: 'full',
+      scopedTokensFile: customRbacPath,
+      jwtPubkeyFile: pemPath,
+      jwtIssuer: 'https://idp.example.com',
+      jwtAudience: 'mcp-npm',
+      env: { SCOPED_AUD_TOKEN: audToken, SHORT_ENV_TOKEN: 'too-short-31-chars-xxxxxxxxxxxx' },
+      nowSeconds: () => now,
+    });
+    const customScopeP = authenticateHttpRequest(`Bearer ${audToken}`, mixedAuthCfg);
+    expect(customScopeP?.principalId).toBe('scoped-auditor');
+    expect(customScopeP?.scopes.has('npm:audit')).toBe(true);
+    expect(customScopeP?.scopes.has('npm:mutate')).toBe(false);
+    expect(customScopeP?.toolsetProfile).toBe('sre-ro'); // MUST NOT inherit static 'full'!
+
+    // <32-char RBAC token_env rejected
+    expect(
+      authenticateHttpRequest('Bearer too-short-31-chars-xxxxxxxxxxxx', mixedAuthCfg)
+    ).toBeNull();
+
+    // JWT omitting mcp_profile MUST NOT inherit static defaultToolsetProfile='full'
+    const noProfileJwt = signJwt(
+      { alg: 'ES256' },
+      {
+        iss: 'https://idp.example.com',
+        aud: 'mcp-npm',
+        sub: 'jwt-no-profile',
+        mcp_role: 'viewer',
+        scope: 'npm:read',
+        exp: now + 300,
+      },
+      ec.privateKey,
+      'ES256'
+    );
+    const noProfileJwtP = authenticateHttpRequest(`Bearer ${noProfileJwt}`, mixedAuthCfg);
+    expect(noProfileJwtP?.principalId).toBe('jwt-no-profile');
+    expect(noProfileJwtP?.toolsetProfile).toBe('sre-ro');
+
+    // Static bearer DOES still receive defaultToolsetProfile='full'
+    expect(authenticateHttpRequest(`Bearer ${strongToken}`, mixedAuthCfg)?.toolsetProfile).toBe(
+      'full'
+    );
   });
 
-  it('REQ-022, REQ-023 & REQ-032 enforces batch cost sliding-window rate limits, TTL key eviction, and 0600 NDJSON audit logs', () => {
+  it('REQ-022, REQ-023 & REQ-032 enforces batch cost sliding-window rate limits, active-key eviction, atomic allowDual & async 0600 NDJSON audit logs', async () => {
     const defaultLimiter = new HttpSlidingWindowRateLimiter();
     expect(defaultLimiter.allow('def', false)).toBe(true);
     expect(defaultLimiter.getTrackedKeyCount()).toBe(1);
@@ -433,7 +558,7 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
       maxReadsPerMinute: 3,
       maxMutationsPerMinute: 2,
       windowMs: 5_000,
-      maxTrackedKeys: 2,
+      maxTrackedKeys: 2, // clamped to minimum 16
       nowMs: () => now,
     });
     expect(limiter.allow('c1', false, 0)).toBe(true); // clamped to cost=1
@@ -466,9 +591,86 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
     expect(limiter.allow('fresh-client', false)).toBe(true);
     expect(limiter.getTrackedKeyCount()).toBe(1);
 
+    // Active-key eviction strictly caps map size at <= maxTrackedKeys (16) without O(N) sweep per request
+    let activeNow = 500_000;
+    const boundedLimiter = new HttpSlidingWindowRateLimiter({
+      maxReadsPerMinute: 3,
+      maxMutationsPerMinute: 2,
+      windowMs: 10_000,
+      maxTrackedKeys: 16,
+      nowMs: () => activeNow,
+    });
+    for (let i = 0; i < 20; i += 1) {
+      expect(boundedLimiter.allow(`active-r-${i}`, false)).toBe(true);
+      expect(boundedLimiter.getTrackedKeyCount()).toBeLessThanOrEqual(16);
+      activeNow += 10;
+    }
+    expect(boundedLimiter.getTrackedKeyCount()).toBe(16);
+    // Also exercise mutation-older eviction branch
+    for (let i = 0; i < 18; i += 1) {
+      expect(boundedLimiter.allow(`active-m-${i}`, true)).toBe(true);
+      expect(boundedLimiter.getTrackedKeyCount()).toBeLessThanOrEqual(16);
+      activeNow += 10;
+    }
+    expect(boundedLimiter.getTrackedKeyCount()).toBe(16);
+
+    // Per-key expiry filter without global sweep + never stores empty [] bucket on rejection
+    let perKeyNow = 100_000;
+    const perKeyLimiter = new HttpSlidingWindowRateLimiter({
+      maxReadsPerMinute: 2,
+      maxMutationsPerMinute: 2,
+      windowMs: 5_000,
+      nowMs: () => perKeyNow,
+    });
+    expect(perKeyLimiter.allow('k-exp', false, 1)).toBe(true); // triggers initial sweep at t=100_000
+    perKeyNow = 103_000;
+    expect(perKeyLimiter.allow('k-exp', false, 1)).toBe(true); // partial expiry target: [100_000, 103_000]
+    perKeyNow = 105_000;
+    expect(perKeyLimiter.allow('k-keep', false, 1)).toBe(true); // triggers sweep at t=105_000 (lastSweep=105_000)
+    perKeyNow = 108_500; // < lastSweep + 5_000, so NO global sweep; k-exp's 103_000 expired (>5_000 ago)!
+    expect(perKeyLimiter.allow('k-exp', false, 3)).toBe(false); // cost 3 > max 2 -> rejected; empty bucket deleted!
+    expect(perKeyLimiter.getTrackedKeyCount()).toBe(1); // only k-keep remains, no empty [] stored for k-exp!
+    // Partial trim without deleting key
+    perKeyNow = 110_000;
+    expect(perKeyLimiter.allow('k-partial', false, 1)).toBe(true); // sweep at 110_000
+    perKeyNow = 113_000;
+    expect(perKeyLimiter.allow('k-partial', false, 1)).toBe(true);
+    perKeyNow = 115_000;
+    expect(perKeyLimiter.allow('k-other', false, 1)).toBe(true); // sweep at 115_000 (lastSweep=115_000)
+    perKeyNow = 116_000; // 110_000 already pruned; add 2 more at 116_000 and 119_000
+    expect(perKeyLimiter.allow('k-partial', false, 1)).toBe(true); // now [113_000, 116_000]
+    perKeyNow = 118_500; // 113_000 expired, 116_000 still active, no global sweep!
+    expect(perKeyLimiter.allow('k-partial', false, 1)).toBe(true); // trims 113_000, allows 118_500
+
+    // Atomic allowDual: rejected mixed batch never burns read OR mutation quota
+    let dualNow = 200_000;
+    const dualLimiter = new HttpSlidingWindowRateLimiter({
+      maxReadsPerMinute: 3,
+      maxMutationsPerMinute: 2,
+      windowMs: 10_000,
+      nowMs: () => dualNow,
+    });
+    expect(dualLimiter.allowDual('batch-user', 0, 0)).toBe(true);
+    expect(dualLimiter.getTrackedKeyCount()).toBe(0);
+    // Read cost (4) exceeds cap (3), mutation cost (2) fits -> must reject AND burn ZERO mutation slots
+    expect(dualLimiter.allowDual('batch-user', 4, 2)).toBe(false);
+    expect(dualLimiter.getTrackedKeyCount()).toBe(0);
+    // Mutation cost (3) exceeds cap (2), read cost (2) fits -> must reject AND burn ZERO read slots
+    expect(dualLimiter.allowDual('batch-user', 2, 3)).toBe(false);
+    expect(dualLimiter.getTrackedKeyCount()).toBe(0);
+    // Both fit -> succeeds atomically and consumes exact quotas (2 reads, 1 mutation)
+    expect(dualLimiter.allowDual('batch-user', 2, 1)).toBe(true);
+    expect(dualLimiter.allowDual('batch-user', 1, 1)).toBe(true);
+    expect(dualLimiter.allowDual('batch-user', 1, 0)).toBe(false);
+    expect(dualLimiter.allowDual('batch-user', 0, 1)).toBe(false);
+    dualNow += 10_001;
+    expect(dualLimiter.allowDual('batch-user', 1, 1)).toBe(true);
+
+    // Async NDJSON audit sink: flush(), 0600 mode, secret redaction, symlink/non-file rejection via onError
     const dir = makeTempDir();
     const auditFile = path.join(dir, 'logs', 'audit.ndjson');
-    const sink = createNdjsonAuditSink(auditFile);
+    const sinkErrors: unknown[] = [];
+    const sink = createNdjsonAuditSink(auditFile, (err) => sinkErrors.push(err));
     sink({
       ts: '2026-12-22T00:00:00.000Z',
       method: 'POST',
@@ -482,6 +684,8 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
       durationMs: 4.2,
       error: 'Bearer supersecrettoken12345 Basic dXNlcjpwYXNz',
     });
+    await sink.flush?.();
+    expect(sinkErrors).toEqual([]);
     expect(fs.statSync(auditFile).mode & 0o777).toBe(0o600);
     const written = fs.readFileSync(auditFile, 'utf8');
     expect(written.endsWith('\n')).toBe(true);
@@ -489,23 +693,83 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
     expect(written).not.toContain('supersecrettoken12345');
     expect(written).not.toContain('dXNlcjpwYXNz');
 
-    // Symlink target blocked by O_NOFOLLOW
+    // Symlink leaf target blocked by O_NOFOLLOW and routed to onError without unhandled rejection
     const target = path.join(dir, 'real.ndjson');
     const link = path.join(dir, 'symlink.ndjson');
     fs.writeFileSync(target, '');
     fs.symlinkSync(target, link);
-    const linkSink = createNdjsonAuditSink(link);
-    expect(() =>
-      linkSink({
-        ts: '2026-12-22T00:00:00.000Z',
-        method: 'GET',
-        path: '/healthz',
-        status: 200,
-        clientIp: '127.0.0.1',
-        principalId: 'anonymous',
-        durationMs: 1,
-      })
-    ).toThrow();
+    const leafErrors: unknown[] = [];
+    const linkSink = createNdjsonAuditSink(link, (err) => leafErrors.push(err));
+    linkSink({
+      ts: '2026-12-22T00:00:00.000Z',
+      method: 'GET',
+      path: '/healthz',
+      status: 200,
+      clientIp: '127.0.0.1',
+      principalId: 'anonymous',
+      durationMs: 1,
+    });
+    await linkSink.flush?.();
+    expect(leafErrors).toHaveLength(1);
+
+    // Omitted onError still swallows rejection cleanly without unhandled rejection
+    const quietLinkSink = createNdjsonAuditSink(link);
+    quietLinkSink({
+      ts: '2026-12-22T00:00:00.000Z',
+      method: 'GET',
+      path: '/healthz',
+      status: 200,
+      clientIp: '127.0.0.1',
+      principalId: 'anonymous',
+      durationMs: 1,
+    });
+    await quietLinkSink.flush?.();
+
+    // Symlink parent directory rejected synchronously on creation
+    const realParent = path.join(dir, 'real-parent');
+    fs.mkdirSync(realParent);
+    const symParent = path.join(dir, 'sym-parent');
+    fs.symlinkSync(realParent, symParent);
+    expect(() => createNdjsonAuditSink(path.join(symParent, 'audit.ndjson'))).toThrow(
+      NpmSecurityError
+    );
+
+    // Parent directory swapped to symlink after sink creation (TOCTOU) routed to onError
+    const swapDir = path.join(dir, 'swap-dir');
+    const swapErrors: unknown[] = [];
+    const swapSink = createNdjsonAuditSink(path.join(swapDir, 'audit.ndjson'), (err) =>
+      swapErrors.push(err)
+    );
+    fs.rmSync(swapDir, { recursive: true, force: true });
+    fs.symlinkSync(realParent, swapDir);
+    swapSink({
+      ts: '2026-12-22T00:00:00.000Z',
+      method: 'GET',
+      path: '/healthz',
+      status: 200,
+      clientIp: '127.0.0.1',
+      principalId: 'anonymous',
+      durationMs: 1,
+    });
+    await swapSink.flush?.();
+    expect(swapErrors).toHaveLength(1);
+    expect(swapErrors[0]).toBeInstanceOf(NpmSecurityError);
+
+    // Character device (/dev/null) rejected as non-regular file and routed to onError
+    const devNullErrors: unknown[] = [];
+    const devNullSink = createNdjsonAuditSink('/dev/null', (err) => devNullErrors.push(err));
+    devNullSink({
+      ts: '2026-12-22T00:00:00.000Z',
+      method: 'GET',
+      path: '/healthz',
+      status: 200,
+      clientIp: '127.0.0.1',
+      principalId: 'anonymous',
+      durationMs: 1,
+    });
+    await devNullSink.flush?.();
+    expect(devNullErrors).toHaveLength(1);
+    expect(devNullErrors[0]).toBeInstanceOf(NpmSecurityError);
 
     expect(formatRedactedErrorLog(new Error('Bearer secret123456789'))).toContain('[REDACTED]');
     expect(formatRedactedErrorLog('raw error')).toBe('raw error');

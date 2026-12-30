@@ -18,6 +18,7 @@ import {
 import { EXIT_SECURITY, NpmConfigError, NpmSecurityError } from '../../src/security/errors.js';
 import {
   HttpSlidingWindowRateLimiter,
+  type AuditSinkFn,
   type HttpAuditRecord,
 } from '../../src/security/httpSecurity.js';
 import {
@@ -43,6 +44,24 @@ afterEach(() => {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
 });
+
+function signTestJwt(
+  alg: 'ES256' | 'RS256',
+  payload: Record<string, unknown>,
+  privateKey: crypto.KeyObject
+): string {
+  const headerSeg = Buffer.from(JSON.stringify({ alg, typ: 'JWT' })).toString('base64url');
+  const payloadSeg = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signingInput = `${headerSeg}.${payloadSeg}`;
+  const sig =
+    alg === 'ES256'
+      ? crypto.sign('sha256', Buffer.from(signingInput), {
+          key: privateKey,
+          dsaEncoding: 'ieee-p1363',
+        })
+      : crypto.sign('sha256', Buffer.from(signingInput), privateKey);
+  return `${signingInput}.${sig.toString('base64url')}`;
+}
 
 function rawHttpRequest(opts: {
   readonly port: number;
@@ -141,7 +160,9 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
         path: '/.well-known/oauth-protected-resource',
       });
       expect(meta.status).toBe(200);
-      expect(meta.body).toContain('npm:mutate');
+      const metaJson = JSON.parse(meta.body) as { resource: string; scopes_supported: string[] };
+      expect(metaJson.resource).toBe(`http://${LOOPBACK_V4}:${port}/mcp`);
+      expect(metaJson.scopes_supported).toContain('npm:mutate');
 
       expect((await rawHttpRequest({ port, method: 'GET', path: '/metrics' })).status).toBe(401);
       expect((await rawHttpRequest({ port, method: 'POST', path: '/metrics' })).status).toBe(405);
@@ -241,44 +262,42 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
         body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/list' }),
       });
       expect(listRes.status).toBe(200);
-      expect(
-        (
-          await rawHttpRequest({
-            port,
-            method: 'POST',
-            path: '/mcp',
-            headers: mcpHeaders,
-            body: '',
-          })
-        ).status
-      ).toBeGreaterThanOrEqual(400);
-      expect(
-        (
-          await rawHttpRequest({
-            port,
-            method: 'POST',
-            path: '/mcp',
-            headers: mcpHeaders,
-            body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: null }),
-          })
-        ).status
-      ).toBeGreaterThanOrEqual(200);
-      expect(
-        (
-          await rawHttpRequest({
-            port,
-            method: 'POST',
-            path: '/mcp',
-            headers: mcpHeaders,
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 11,
-              method: 'tools/call',
-              params: { name: 123 },
-            }),
-          })
-        ).status
-      ).toBeGreaterThanOrEqual(200);
+      const emptyBodyRes = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/mcp',
+        headers: mcpHeaders,
+        body: '',
+      });
+      expect(emptyBodyRes.status).toBe(400);
+      expect(emptyBodyRes.body).toContain('-32700');
+
+      const nullParamsRes = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/mcp',
+        headers: mcpHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: null }),
+      });
+      expect(nullParamsRes.status).toBe(400);
+      expect(nullParamsRes.body).toContain('-32700');
+
+      const badToolNameRes = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/mcp',
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: { name: 123 },
+        }),
+      });
+      expect(badToolNameRes.status).toBe(200);
+      expect(badToolNameRes.body).toContain('-32603');
+      expect(badToolNameRes.body).toContain('invalid_type');
+
       expect(
         (
           await rawHttpRequest({
@@ -314,17 +333,55 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
           })
         ).status
       ).toBe(200);
-      expect(
-        (
-          await rawHttpRequest({
-            port,
-            method: 'POST',
-            path: '/mcp',
-            headers: mcpHeaders,
-            body: 'null',
-          })
-        ).status
-      ).toBeGreaterThanOrEqual(200);
+
+      const nullBodyRes = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/mcp',
+        headers: mcpHeaders,
+        body: 'null',
+      });
+      expect(nullBodyRes.status).toBe(400);
+      expect(nullBodyRes.body).toContain('-32700');
+
+      // Empty JSON-RPC batch [] is rejected with HTTP 400 EMPTY_BATCH
+      const emptyBatchRes = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/mcp',
+        headers: mcpHeaders,
+        body: '[]',
+      });
+      expect(emptyBatchRes.status).toBe(400);
+      expect(JSON.parse(emptyBatchRes.body)).toEqual({
+        error: 'EMPTY_BATCH',
+        message: 'JSON-RPC batch array must not be empty.',
+      });
+
+      // Allowed 2-call read JSON-RPC batch succeeds and returns both tool results
+      const allowedBatchRes = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/mcp',
+        headers: mcpHeaders,
+        body: JSON.stringify([
+          {
+            jsonrpc: '2.0',
+            id: 101,
+            method: 'tools/call',
+            params: { name: 'npm_list_instances', arguments: {} },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 102,
+            method: 'tools/call',
+            params: { name: 'npm_get_hosts_report', arguments: {} },
+          },
+        ]),
+      });
+      expect(allowedBatchRes.status).toBe(200);
+      expect(allowedBatchRes.body).toContain('npm.protected.local');
+      expect(allowedBatchRes.body).toContain('"proxy":2');
 
       // REQ-034: Shared HybridSafeModePlanner across 2 separate stateless HTTP requests (plan -> apply)
       const planHttp = await rawHttpRequest({
@@ -568,10 +625,11 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
       });
       expect(mSecops.status).toBe(200);
       expect(mSecops.body).toContain('npm_certificate_expiry_timestamp_seconds');
-      expect(fs.existsSync(auditPath)).toBe(true);
     } finally {
       await runningHttp.close();
     }
+    expect(fs.existsSync(auditPath)).toBe(true);
+    expect(fs.readFileSync(auditPath, 'utf8')).toContain('/metrics');
 
     // Public-IP /healthz rejection (403) + unhandled route error redaction (500) + audit error field
     const loggedErrors: string[] = [];
@@ -707,5 +765,462 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
     });
     expect(runningStdio.mode).toBe('stdio');
     await runningStdio.close();
+  });
+
+  it('REQ-021..REQ-023 & REQ-033..REQ-034 verifies ES256/RS256 JWTs, viewer/secops mutate refusal, pre-auth 429, atomic mixed-batch quota & resilient auditSink flush', async () => {
+    const fake = new FakeNpmServer();
+    const runtime = loadRuntimeConfig({
+      NPM_URL: 'http://npm.protected.local:81',
+      NPM_EMAIL: 'agent@example.com',
+      NPM_PASSWORD: 'correct-secret',
+      NPM_OFFLINE: 'true',
+      NPM_ALLOW_WRITES: 'true',
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. Real signed ES256 JWT (secops) -> 200 on /metrics, 200 on read /mcp, REFUSED RBAC_MUTATE_DENIED on mutate /mcp
+    const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const ecAudits: HttpAuditRecord[] = [];
+    const ecServer = createStreamableHttpServer({
+      runtime,
+      auth: {
+        preloadedJwtPublicKeyObj: ec.publicKey,
+        jwtAlg: 'ES256',
+        jwtIssuer: 'https://idp.example.com',
+        jwtAudience: 'mcp-npm',
+        defaultToolsetProfile: 'full',
+      },
+      serverDeps: { clientDeps: { fetchFn: fake.createFetch() } },
+      auditSink: (r) => ecAudits.push(r),
+    });
+    await new Promise<void>((resolve) => ecServer.listen(0, LOOPBACK_V4, resolve));
+    const ecPort = (ecServer.address() as { port: number }).port;
+    try {
+      const es256Secops = signTestJwt(
+        'ES256',
+        {
+          iss: 'https://idp.example.com',
+          aud: 'mcp-npm',
+          sub: 'secops-es256',
+          mcp_role: 'secops',
+          mcp_profile: 'full',
+          scope: 'npm:read npm:audit',
+          exp: nowSec + 300,
+        },
+        ec.privateKey
+      );
+      const mRes = await rawHttpRequest({
+        port: ecPort,
+        method: 'GET',
+        path: '/metrics',
+        headers: { Authorization: `Bearer ${es256Secops}` },
+      });
+      expect(mRes.status).toBe(200);
+
+      const mcpRead = await rawHttpRequest({
+        port: ecPort,
+        method: 'POST',
+        path: '/mcp',
+        headers: {
+          Authorization: `Bearer ${es256Secops}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'npm_list_instances', arguments: {} },
+        }),
+      });
+      expect(mcpRead.status).toBe(200);
+      expect(ecAudits.some((r) => r.principalId === 'secops-es256')).toBe(true);
+
+      const secopsMutate = await rawHttpRequest({
+        port: ecPort,
+        method: 'POST',
+        path: '/mcp',
+        headers: {
+          Authorization: `Bearer ${es256Secops}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'npm_create_proxy_host',
+            arguments: {
+              domain_names: ['es256-refused.example.com'],
+              forward_scheme: 'http',
+              forward_host: '10.0.0.8',
+              forward_port: 8080,
+            },
+          },
+        }),
+      });
+      expect(secopsMutate.status).toBe(200);
+      expect(secopsMutate.body).toContain('RBAC_MUTATE_DENIED');
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        ecServer.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+
+    // 2. Real signed RS256 JWT (admin) on /metrics + /mcp AND viewer static bearer mutate refusal
+    const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const rsaServer = createStreamableHttpServer({
+      runtime,
+      auth: {
+        bearerToken: TOKEN,
+        defaultRole: 'viewer',
+        defaultToolsetProfile: 'full',
+        preloadedJwtPublicKeyObj: rsa.publicKey,
+        jwtAlg: 'RS256',
+        jwtIssuer: 'https://idp.example.com',
+        jwtAudience: 'mcp-npm',
+      },
+      serverDeps: { clientDeps: { fetchFn: fake.createFetch() } },
+    });
+    await new Promise<void>((resolve) => rsaServer.listen(0, LOOPBACK_V4, resolve));
+    const rsaPort = (rsaServer.address() as { port: number }).port;
+    try {
+      const rs256Admin = signTestJwt(
+        'RS256',
+        {
+          iss: 'https://idp.example.com',
+          aud: 'mcp-npm',
+          sub: 'admin-rs256',
+          mcp_role: 'admin',
+          mcp_profile: 'full',
+          scope: 'npm:read npm:audit npm:mutate',
+          exp: nowSec + 300,
+        },
+        rsa.privateKey
+      );
+      expect(
+        (
+          await rawHttpRequest({
+            port: rsaPort,
+            method: 'GET',
+            path: '/metrics',
+            headers: { Authorization: `Bearer ${rs256Admin}` },
+          })
+        ).status
+      ).toBe(200);
+
+      const adminCreate = await rawHttpRequest({
+        port: rsaPort,
+        method: 'POST',
+        path: '/mcp',
+        headers: {
+          Authorization: `Bearer ${rs256Admin}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'npm_create_proxy_host',
+            arguments: {
+              domain_names: ['rs256-ok.example.com'],
+              forward_scheme: 'http',
+              forward_host: '10.0.0.8',
+              forward_port: 8080,
+            },
+          },
+        }),
+      });
+      expect(adminCreate.status).toBe(200);
+      expect(adminCreate.body).toContain('rs256-ok.example.com');
+
+      const viewerMutate = await rawHttpRequest({
+        port: rsaPort,
+        method: 'POST',
+        path: '/mcp',
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'npm_create_proxy_host',
+            arguments: {
+              domain_names: ['viewer-denied.example.com'],
+              forward_scheme: 'http',
+              forward_host: '10.0.0.8',
+              forward_port: 8080,
+            },
+          },
+        }),
+      });
+      expect(viewerMutate.status).toBe(200);
+      expect(viewerMutate.body).toContain('RBAC_MUTATE_DENIED');
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        rsaServer.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+
+    // 3. Pre-auth rate limit on /mcp (missing & invalid Authorization hit 429 cleanly without starving valid principal)
+    const preAuthServer = createStreamableHttpServer({
+      runtime,
+      auth: { bearerToken: TOKEN, defaultRole: 'admin', defaultToolsetProfile: 'full' },
+      serverDeps: { clientDeps: { fetchFn: fake.createFetch() } },
+      rateLimiter: new HttpSlidingWindowRateLimiter({
+        maxReadsPerMinute: 2,
+        maxMutationsPerMinute: 2,
+      }),
+    });
+    await new Promise<void>((resolve) => preAuthServer.listen(0, LOOPBACK_V4, resolve));
+    const prePort = (preAuthServer.address() as { port: number }).port;
+    try {
+      expect((await rawHttpRequest({ port: prePort, method: 'POST', path: '/mcp' })).status).toBe(
+        401
+      );
+      expect(
+        (
+          await rawHttpRequest({
+            port: prePort,
+            method: 'POST',
+            path: '/mcp',
+            headers: { Authorization: 'Bearer wrong-token' },
+          })
+        ).status
+      ).toBe(401);
+      const thirdUnauth = await rawHttpRequest({ port: prePort, method: 'POST', path: '/mcp' });
+      expect(thirdUnauth.status).toBe(429);
+      expect(thirdUnauth.headers['retry-after']).toBe('60');
+      // Valid authenticated principal is NOT starved by unauthenticated brute force
+      const validReq = await rawHttpRequest({
+        port: prePort,
+        method: 'POST',
+        path: '/mcp',
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'npm_list_instances', arguments: {} },
+        }),
+      });
+      expect(validReq.status).toBe(200);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        preAuthServer.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+
+    // 4. Atomic mixed-batch rate limiting via allowDual: rejected mixed batch does NOT consume mutation quota
+    const atomicServer = createStreamableHttpServer({
+      runtime,
+      auth: { bearerToken: TOKEN, defaultRole: 'admin', defaultToolsetProfile: 'full' },
+      serverDeps: { clientDeps: { fetchFn: fake.createFetch() } },
+      rateLimiter: new HttpSlidingWindowRateLimiter({
+        maxReadsPerMinute: 1,
+        maxMutationsPerMinute: 1,
+      }),
+    });
+    await new Promise<void>((resolve) => atomicServer.listen(0, LOOPBACK_V4, resolve));
+    const atomicPort = (atomicServer.address() as { port: number }).port;
+    const atomicHeaders = {
+      Authorization: `Bearer ${TOKEN}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    };
+    try {
+      const mixedOverRead = await rawHttpRequest({
+        port: atomicPort,
+        method: 'POST',
+        path: '/mcp',
+        headers: atomicHeaders,
+        body: JSON.stringify([
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'npm_list_instances', arguments: {} },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'npm_get_hosts_report', arguments: {} },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: {
+              name: 'npm_create_proxy_host',
+              arguments: {
+                domain_names: ['atomic-mix.example.com'],
+                forward_scheme: 'http',
+                forward_host: '10.0.0.8',
+                forward_port: 8080,
+                dry_run: true,
+              },
+            },
+          },
+        ]),
+      });
+      expect(mixedOverRead.status).toBe(429);
+
+      // Mutation bucket is STILL intact (1 remaining) -> single mutation succeeds!
+      const intactMut = await rawHttpRequest({
+        port: atomicPort,
+        method: 'POST',
+        path: '/mcp',
+        headers: atomicHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: {
+            name: 'npm_create_proxy_host',
+            arguments: {
+              domain_names: ['atomic-intact.example.com'],
+              forward_scheme: 'http',
+              forward_host: '10.0.0.8',
+              forward_port: 8080,
+              dry_run: true,
+            },
+          },
+        }),
+      });
+      expect(intactMut.status).toBe(200);
+      expect(intactMut.body).toContain('DRY_RUN');
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        atomicServer.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+
+    // Symmetric check: rejected over-mutation mixed batch does NOT consume read quota
+    const atomicServer2 = createStreamableHttpServer({
+      runtime,
+      auth: { bearerToken: TOKEN, defaultRole: 'admin', defaultToolsetProfile: 'full' },
+      serverDeps: { clientDeps: { fetchFn: fake.createFetch() } },
+      rateLimiter: new HttpSlidingWindowRateLimiter({
+        maxReadsPerMinute: 1,
+        maxMutationsPerMinute: 1,
+      }),
+    });
+    await new Promise<void>((resolve) => atomicServer2.listen(0, LOOPBACK_V4, resolve));
+    const atomicPort2 = (atomicServer2.address() as { port: number }).port;
+    try {
+      const mixedOverMut = await rawHttpRequest({
+        port: atomicPort2,
+        method: 'POST',
+        path: '/mcp',
+        headers: atomicHeaders,
+        body: JSON.stringify([
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'npm_list_instances', arguments: {} },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: {
+              name: 'npm_create_proxy_host',
+              arguments: {
+                domain_names: ['m1.example.com'],
+                forward_scheme: 'http',
+                forward_host: '10.0.0.8',
+                forward_port: 8080,
+                dry_run: true,
+              },
+            },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: {
+              name: 'npm_create_proxy_host',
+              arguments: {
+                domain_names: ['m2.example.com'],
+                forward_scheme: 'http',
+                forward_host: '10.0.0.8',
+                forward_port: 8080,
+                dry_run: true,
+              },
+            },
+          },
+        ]),
+      });
+      expect(mixedOverMut.status).toBe(429);
+
+      const intactRead = await rawHttpRequest({
+        port: atomicPort2,
+        method: 'POST',
+        path: '/mcp',
+        headers: atomicHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'npm_list_instances', arguments: {} },
+        }),
+      });
+      expect(intactRead.status).toBe(200);
+      expect(intactRead.body).toContain('npm.protected.local');
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        atomicServer2.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+
+    // 5. Throwing auditSink + failing flush() never crash the HTTP server and log redacted errors
+    const sinkLogs: string[] = [];
+    let flushCalled = 0;
+    const throwingSink: AuditSinkFn = Object.assign(
+      () => {
+        throw new Error('disk full Bearer secret-token-abcdef1234567890');
+      },
+      {
+        flush: async () => {
+          flushCalled += 1;
+          throw new Error('flush failed Bearer secret-token-abcdef1234567890');
+        },
+      }
+    );
+    const resilientServer = createStreamableHttpServer({
+      runtime,
+      auth: { bearerToken: TOKEN },
+      auditSink: throwingSink,
+      errorLogger: (m) => sinkLogs.push(m),
+    });
+    await new Promise<void>((resolve) => resilientServer.listen(0, LOOPBACK_V4, resolve));
+    const resPort = (resilientServer.address() as { port: number }).port;
+    try {
+      const h1 = await rawHttpRequest({ port: resPort, method: 'GET', path: '/healthz' });
+      expect(h1.status).toBe(200);
+      const h2 = await rawHttpRequest({ port: resPort, method: 'GET', path: '/healthz' });
+      expect(h2.status).toBe(200);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        resilientServer.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+    expect(flushCalled).toBe(1);
+    expect(sinkLogs.some((m) => m.includes('audit sink error'))).toBe(true);
+    expect(sinkLogs.some((m) => m.includes('audit flush error'))).toBe(true);
+    expect(sinkLogs.join('\n')).not.toContain('secret-token-abcdef1234567890');
   });
 });

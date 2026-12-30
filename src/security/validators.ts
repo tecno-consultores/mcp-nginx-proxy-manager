@@ -11,6 +11,11 @@ const ALLOWED_PATH_CHAR_RE = /^[A-Za-z0-9/._~%-]+$/;
 const LABEL_CHARS_RE = /^[a-z0-9-]+$/i;
 const DIGITS_ONLY_RE = /^\d+$/;
 const POSITIVE_INT_STR_RE = /^[1-9]\d*$/;
+const FORWARD_FORBIDDEN_RE = /[\s@'"$;{}\\]/;
+
+function hasBracket(value: string): boolean {
+  return value.includes('[') || value.includes(']');
+}
 
 export function hasControlCharacters(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -157,19 +162,99 @@ export function validateHostOrIp(value: string, field = 'host'): string {
   }
 }
 
+function extractBracketRestPort(rest: string): string | undefined {
+  if (rest === '') {
+    return undefined;
+  }
+  if (!rest.startsWith(':') || hasBracket(rest)) {
+    throw new NpmValidationError('forward_domain_name is invalid');
+  }
+  return rest.slice(1);
+}
+
+function parseBracketedAuthority(authority: string): {
+  readonly host: string;
+  readonly portStr: string | undefined;
+} {
+  const closeIdx = authority.indexOf(']');
+  if (closeIdx <= 1) {
+    throw new NpmValidationError('forward_domain_name contains forbidden characters');
+  }
+  const host = authority.slice(1, closeIdx);
+  if (net.isIP(host) !== 6) {
+    throw new NpmValidationError('forward_domain_name is invalid');
+  }
+  return { host, portStr: extractBracketRestPort(authority.slice(closeIdx + 1)) };
+}
+
+function parsePlainAuthority(authority: string): {
+  readonly host: string;
+  readonly portStr: string | undefined;
+} {
+  if (hasBracket(authority)) {
+    throw new NpmValidationError('forward_domain_name contains forbidden characters');
+  }
+  const colonIdx = authority.indexOf(':');
+  if (colonIdx === -1) {
+    return { host: authority, portStr: undefined };
+  }
+  const host = authority.slice(0, colonIdx);
+  const portStr = authority.slice(colonIdx + 1);
+  if (portStr.includes(':')) {
+    throw new NpmValidationError('forward_domain_name IPv6 literals must be enclosed in brackets');
+  }
+  return { host, portStr };
+}
+
+function validateOptionalForwardPort(portStr: string | undefined): void {
+  if (portStr === undefined) {
+    return;
+  }
+  if (!POSITIVE_INT_STR_RE.test(portStr)) {
+    throw new NpmValidationError('forward_domain_name port must be an integer between 1 and 65535');
+  }
+  validatePort(Number(portStr), 'forward_domain_name port');
+}
+
+function splitForwardAuthorityAndPath(trimmed: string): {
+  readonly authority: string;
+  readonly pathPart: string | undefined;
+} {
+  const slashIdx = trimmed.indexOf('/');
+  if (slashIdx === -1) {
+    return { authority: trimmed, pathPart: undefined };
+  }
+  return { authority: trimmed.slice(0, slashIdx), pathPart: trimmed.slice(slashIdx) };
+}
+
+function validateForwardAuthority(authority: string): void {
+  const { host, portStr } = authority.startsWith('[')
+    ? parseBracketedAuthority(authority)
+    : parsePlainAuthority(authority);
+  validateHostOrIp(host, 'forward_domain_name');
+  validateOptionalForwardPort(portStr);
+}
+
+function assertForwardDomainEnvelope(trimmed: string): void {
+  if (trimmed.length === 0 || trimmed.length > 253) {
+    throw new NpmValidationError('forward_domain_name is invalid');
+  }
+  if (FORWARD_FORBIDDEN_RE.test(trimmed)) {
+    throw new NpmValidationError('forward_domain_name contains forbidden characters');
+  }
+}
+
 export function validateForwardDomainName(value: string): string {
   if (hasControlCharacters(value)) {
     throw new NpmValidationError('forward_domain_name is invalid');
   }
   const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed.length > 253) {
-    throw new NpmValidationError('forward_domain_name is invalid');
+  assertForwardDomainEnvelope(trimmed);
+  const { authority, pathPart } = splitForwardAuthorityAndPath(trimmed);
+  validateForwardAuthority(authority);
+  if (pathPart !== undefined) {
+    validateLocationPath(pathPart);
   }
-  if (/\s|[;{}[\]\\]/.test(trimmed)) {
-    throw new NpmValidationError('forward_domain_name contains forbidden characters');
-  }
-  const hostPart = trimmed.split('/', 1)[0]!.split(':', 1)[0]!;
-  validateHostOrIp(hostPart, 'forward_domain_name');
   return trimmed;
 }
 

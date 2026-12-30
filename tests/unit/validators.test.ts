@@ -166,9 +166,14 @@ describe('REQ-003, REQ-035 & REQ-037: Strict Input Validators & Typed Error Taxo
     expect(() => validateHostname('a..example.com')).toThrow(/invalid DNS label/);
     expect(() => validateHostname(`${'a'.repeat(64)}.example.com`)).toThrow(/invalid DNS label/);
 
+    expect(validateForwardDomainName('example.com')).toBe('example.com');
+    expect(validateForwardDomainName('example.com:8443/app')).toBe('example.com:8443/app');
     expect(validateForwardDomainName('  app.example.com:8443/v1  ')).toBe(
       'app.example.com:8443/v1'
     );
+    expect(validateForwardDomainName('[2001:db8::1]:8443/app')).toBe('[2001:db8::1]:8443/app');
+    expect(validateForwardDomainName('[::1]')).toBe('[::1]');
+    expect(validateForwardDomainName('10.0.0.5:8080/api')).toBe('10.0.0.5:8080/api');
     expect(() => validateForwardDomainName('')).toThrow(/forward_domain_name is invalid/);
     expect(() => validateForwardDomainName('a'.repeat(254))).toThrow(
       /forward_domain_name is invalid/
@@ -182,6 +187,29 @@ describe('REQ-003, REQ-035 & REQ-037: Strict Input Validators & Typed Error Taxo
     );
     expect(() => validateForwardDomainName('app.example.com\\x')).toThrow(/forbidden characters/);
     expect(() => validateForwardDomainName('app{1}.example.com')).toThrow(/forbidden characters/);
+    expect(() => validateForwardDomainName('example.com:80@evil.com')).toThrow(
+      /forbidden characters/
+    );
+    expect(() => validateForwardDomainName('example.com/"$arg_x')).toThrow(/forbidden characters/);
+    expect(() => validateForwardDomainName("example.com/'quoted")).toThrow(/forbidden characters/);
+    expect(() => validateForwardDomainName('example.com/$var')).toThrow(/forbidden characters/);
+    expect(() => validateForwardDomainName('app[1].example.com')).toThrow(/forbidden characters/);
+    expect(() => validateForwardDomainName('[]')).toThrow(/forbidden characters/);
+    expect(() => validateForwardDomainName('example.com:99999')).toThrow(
+      /integer between 1 and 65535/
+    );
+    expect(() => validateForwardDomainName('example.com:notaport')).toThrow(
+      /integer between 1 and 65535/
+    );
+    expect(() => validateForwardDomainName('example.com:')).toThrow(/integer between 1 and 65535/);
+    expect(() => validateForwardDomainName('example.com:0')).toThrow(/integer between 1 and 65535/);
+    expect(() => validateForwardDomainName('2001:db8::1')).toThrow(/brackets/);
+    expect(() => validateForwardDomainName('[not-ipv6]:80')).toThrow(
+      /forward_domain_name is invalid/
+    );
+    expect(() => validateForwardDomainName('[::1]extra')).toThrow(/forward_domain_name is invalid/);
+    expect(() => validateForwardDomainName('[::1]:80]')).toThrow(/forward_domain_name is invalid/);
+    expect(() => validateForwardDomainName('example.com/../etc')).toThrow(/traversal/);
 
     expect(validateHostOrIp('10.0.0.5')).toBe('10.0.0.5');
     expect(validateHostOrIp('2001:db8::1')).toBe('2001:db8::1');

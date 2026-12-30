@@ -44,11 +44,15 @@ done
 load_local_env_securely() {
   local env_file mode_oct
   env_file="${REPO_ROOT}/.env"
+  if [[ -L "${env_file}" ]]; then
+    echo "ERROR: '${env_file}' must not be a symlink (SEG-01)." >&2
+    exit 1
+  fi
   if [[ ! -f "${env_file}" ]]; then
     return 0
   fi
   mode_oct="$(stat -c '%a' "${env_file}" 2>/dev/null || stat -f '%Lp' "${env_file}" 2>/dev/null || echo "")"
-  if [[ -z "${mode_oct}" ]] || (( (8#${mode_oct} & 8#077) != 0 )); then
+  if [[ -z "${mode_oct}" ]] || [[ ! "${mode_oct}" =~ ^[0-7]+$ ]] || (( (8#${mode_oct} & 8#077) != 0 )); then
     echo "ERROR: '${env_file}' has unsafe permissions (${mode_oct:-unknown}); chmod 0600 required before sourcing (SEG-01)." >&2
     exit 1
   fi
@@ -95,12 +99,12 @@ publish_npm() {
     echo "ERROR: NPM_TOKEN is required in .env (0600) or environment for 100% local Docker npm publish." >&2
     exit 4
   fi
-  docker run --rm --restart=no \
+  NODE_AUTH_TOKEN="${NPM_TOKEN}" docker run --rm --restart=no \
     --security-opt=no-new-privileges:true --cap-drop=ALL \
     -u "${QA_UID}:${QA_GID}" \
     -e HOME=/tmp -e NPM_CONFIG_CACHE=/tmp/.npm -e PNPM_HOME=/tmp/.pnpm \
     -e pnpm_config_store_dir=/tmp/.pnpm-store -e pnpm_config_manage_package_manager_versions=false \
-    -e NODE_AUTH_TOKEN="${NPM_TOKEN}" \
+    -e NODE_AUTH_TOKEN \
     -v "${REPO_ROOT}:/app:ro" -w /app "${NODE_IMAGE}" \
     bash -euo pipefail -c '
       umask 077
@@ -138,11 +142,11 @@ publish_mcp_registry() {
     echo "ERROR: MCP_GITHUB_TOKEN (GitHub Classic PAT with read:org) is required for local MCP Registry publish." >&2
     exit 4
   fi
-  docker run --rm --restart=no \
+  MCP_GITHUB_TOKEN="${MCP_GITHUB_TOKEN:-}" docker run --rm --restart=no \
     --security-opt=no-new-privileges:true --cap-drop=ALL \
     -u "${QA_UID}:${QA_GID}" \
     -e HOME=/tmp -e MCP_PUB_URL="${url}" -e MCP_PUB_SHA="${sha}" \
-    -e MCP_MODE="${mode}" -e MCP_GITHUB_TOKEN="${MCP_GITHUB_TOKEN:-}" \
+    -e MCP_MODE="${mode}" -e MCP_GITHUB_TOKEN \
     -v "${REPO_ROOT}:/app:ro" -w /app "${NODE_IMAGE}" \
     sh -c 'set -eu; set +x; umask 077; curl -fsSL "$MCP_PUB_URL" -o /tmp/m.tgz; printf "%s  /tmp/m.tgz\n" "$MCP_PUB_SHA" | sha256sum -c - >/dev/null; tar -xzf /tmp/m.tgz -C /tmp mcp-publisher; /tmp/mcp-publisher validate /app/server.json; if [ "$MCP_MODE" = publish ]; then /tmp/mcp-publisher login github --token "$MCP_GITHUB_TOKEN" && /tmp/mcp-publisher publish /app/server.json; fi'
 }

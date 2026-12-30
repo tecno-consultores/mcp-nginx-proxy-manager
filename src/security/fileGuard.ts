@@ -35,7 +35,7 @@ function assertStrictMode0600(filePath: string, mode: number): void {
   }
 }
 
-function assertNoParentSymlinkEscape(resolvedPath: string): void {
+export function assertNoParentSymlinkEscape(resolvedPath: string): void {
   const parentDir = path.dirname(resolvedPath);
   const realParent = fs.realpathSync(parentDir);
   if (realParent !== parentDir) {
@@ -101,17 +101,36 @@ export function readSecureTextFile(filePath: string, maxBytes: number = DEFAULT_
   }
 }
 
-function assertNoSymlinkPathComponent(dirPath: string): void {
+function lstatOrNull(targetPath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function checkPathComponentExists(cursor: string): boolean {
+  const stats = lstatOrNull(cursor);
+  if (stats === null) {
+    return false;
+  }
+  if (stats.isSymbolicLink()) {
+    throw new NpmSecurityError(`Refusing symlink path component: ${cursor}`, 'SYMLINK_BLOCKED');
+  }
+  return true;
+}
+
+export function assertNoSymlinkPathComponent(dirPath: string): void {
   const resolved = path.resolve(dirPath);
   let cursor = path.parse(resolved).root;
   const parts = resolved.slice(cursor.length).split(path.sep).filter(Boolean);
   for (const part of parts) {
     cursor = path.join(cursor, part);
-    if (!fs.existsSync(cursor)) {
+    if (!checkPathComponentExists(cursor)) {
       return;
-    }
-    if (fs.lstatSync(cursor).isSymbolicLink()) {
-      throw new NpmSecurityError(`Refusing symlink in path: ${cursor}`, 'SYMLINK_BLOCKED');
     }
   }
 }

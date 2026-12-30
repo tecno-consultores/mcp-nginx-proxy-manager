@@ -12,6 +12,10 @@ import {
   NpmSecurityError,
   NpmTransportError,
 } from '../security/errors.js';
+import {
+  assertNoParentSymlinkEscape,
+  assertNoSymlinkPathComponent,
+} from '../security/fileGuard.js';
 import { redactErrorMessage } from '../security/redactor.js';
 import { InstanceCircuitBreaker } from './circuitBreaker.js';
 import { generateTotpCode } from './totp.js';
@@ -53,18 +57,33 @@ interface TokenApiResponse {
   readonly challenge_token?: string;
 }
 
-function readSafeCaBundle(caFile: string): string {
-  const resolved = path.resolve(caFile);
-  let stats: fs.Stats;
+const CA_OPEN_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+
+function openCaFd(resolved: string): number {
   try {
-    stats = fs.lstatSync(resolved);
-  } catch {
+    return fs.openSync(resolved, CA_OPEN_FLAGS);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new NpmSecurityError(`Refusing unsafe TLS CA file: ${resolved}`, 'SYMLINK_BLOCKED');
+    }
     throw new NpmSecurityError(`TLS CA file does not exist: ${resolved}`, 'FILE_NOT_FOUND');
   }
-  if (stats.isSymbolicLink() || !stats.isFile() || stats.size > MAX_CA_FILE_BYTES) {
-    throw new NpmSecurityError(`Refusing unsafe TLS CA file: ${resolved}`, 'UNSAFE_CA_FILE');
+}
+
+function readSafeCaBundle(caFile: string): string {
+  const resolved = path.resolve(caFile);
+  assertNoSymlinkPathComponent(path.dirname(resolved));
+  const fd = openCaFd(resolved);
+  try {
+    assertNoParentSymlinkEscape(resolved);
+    const stats = fs.fstatSync(fd);
+    if (!stats.isFile() || stats.size > MAX_CA_FILE_BYTES) {
+      throw new NpmSecurityError(`Refusing unsafe TLS CA file: ${resolved}`, 'UNSAFE_CA_FILE');
+    }
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
   }
-  return fs.readFileSync(resolved, 'utf8');
 }
 
 function buildConnectorOptions(config: NpmInstanceConfig): buildConnector.BuildOptions {

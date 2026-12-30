@@ -167,9 +167,115 @@ describe('REQ-005..REQ-007, REQ-030 & REQ-036: Adaptive NpmClient, Binary ZIP, C
       );
       expect(disp).toBeDefined();
       await disp?.close();
+
+      // Reject missing, leaf symlink, parent symlink, directory, and oversized (>1MiB) tlsCaFile
+      expect(() =>
+        buildTlsDispatcher(
+          baseInstance({
+            url: 'https://npm.example.com',
+            tlsCaFile: path.join(tmpCaDir, 'missing.pem'),
+          })
+        )
+      ).toThrow(NpmSecurityError);
+
+      const symCa = path.join(tmpCaDir, 'ca-link.pem');
+      fs.symlinkSync(caPath, symCa);
+      expect(() =>
+        buildTlsDispatcher(baseInstance({ url: 'https://npm.example.com', tlsCaFile: symCa }))
+      ).toThrow(NpmSecurityError);
+
+      const symCaDir = path.join(os.tmpdir(), `mcp-npm-casym-${Date.now()}`);
+      fs.symlinkSync(tmpCaDir, symCaDir);
+      try {
+        expect(() =>
+          buildTlsDispatcher(
+            baseInstance({
+              url: 'https://npm.example.com',
+              tlsCaFile: path.join(symCaDir, 'ca.pem'),
+            })
+          )
+        ).toThrow(NpmSecurityError);
+      } finally {
+        fs.rmSync(symCaDir, { force: true });
+      }
+
+      expect(() =>
+        buildTlsDispatcher(baseInstance({ url: 'https://npm.example.com', tlsCaFile: tmpCaDir }))
+      ).toThrow(NpmSecurityError);
+
+      const hugeCa = path.join(tmpCaDir, 'huge-ca.pem');
+      fs.writeFileSync(hugeCa, Buffer.alloc(1024 * 1024 + 1, 0x41));
+      expect(() =>
+        buildTlsDispatcher(baseInstance({ url: 'https://npm.example.com', tlsCaFile: hugeCa }))
+      ).toThrow(NpmSecurityError);
     } finally {
       fs.rmSync(tmpCaDir, { recursive: true, force: true });
     }
+
+    // Proactive 60s JWT refresh with deterministic clock + redirect: 'manual' enforcement
+    let authClock = 1_700_000_000_000;
+    let proactiveLogins = 0;
+    const seenRedirects: (string | undefined)[] = [];
+    const proactiveClient = new NpmClient(baseInstance(), {
+      now: () => authClock,
+      fetchFn: async (input, init) => {
+        seenRedirects.push(init?.redirect);
+        const u = input instanceof URL ? input.toString() : '';
+        if (u.endsWith('/api/tokens')) {
+          proactiveLogins += 1;
+          return new Response(
+            JSON.stringify({
+              token: `tok-${proactiveLogins}`,
+              expires: new Date(authClock + 120_000).toISOString(),
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    await proactiveClient.get('/nginx/proxy-hosts');
+    expect(proactiveLogins).toBe(1);
+    authClock += 59_999; // 60_001ms remaining -> still outside 60s refresh margin
+    await proactiveClient.get('/nginx/proxy-hosts');
+    expect(proactiveLogins).toBe(1);
+    authClock += 1; // exactly 60_000ms remaining -> proactive refresh triggers!
+    await proactiveClient.get('/nginx/proxy-hosts');
+    expect(proactiveLogins).toBe(2);
+    expect(seenRedirects.every((r) => r === 'manual')).toBe(true);
+
+    // Persistent-401 single-retry cap (exactly 2 logins total on both JSON get() and getBinary())
+    let persistentLogins = 0;
+    const persistent401Client = new NpmClient(baseInstance(), {
+      fetchFn: async (input) => {
+        const u = input instanceof URL ? input.toString() : '';
+        if (u.endsWith('/api/tokens')) {
+          persistentLogins += 1;
+          return new Response(JSON.stringify({ token: `p401-${persistentLogins}` }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ error: { message: 'expired' } }), { status: 401 });
+      },
+    });
+    await expect(persistent401Client.get('/nginx/proxy-hosts')).rejects.toThrow(NpmApiError);
+    expect(persistentLogins).toBe(2);
+
+    let bin401Logins = 0;
+    const persistentBin401Client = new NpmClient(baseInstance(), {
+      fetchFn: async (input) => {
+        const u = input instanceof URL ? input.toString() : '';
+        if (u.endsWith('/api/tokens')) {
+          bin401Logins += 1;
+          return new Response(JSON.stringify({ token: `b401-${bin401Logins}` }), { status: 200 });
+        }
+        return new Response('', { status: 401 });
+      },
+    });
+    await expect(
+      persistentBin401Client.getBinary('/nginx/certificates/1/download')
+    ).rejects.toThrow(NpmApiError);
+    expect(bin401Logins).toBe(2);
 
     const noExpClient = new NpmClient(baseInstance(), {
       fetchFn: async (input) => {

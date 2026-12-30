@@ -20,6 +20,9 @@ coverage/
 reports/
 .stryker-tmp/
 *.tgz
+
+# Local secrets & private fleet inventories
 .env
-.env.local
-.env.deploy
+.env.*
+!.env.example
+config/npm-fleet.yaml

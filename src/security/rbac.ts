@@ -341,10 +341,10 @@ export function authenticateHttpRequest(
   if (credential === null) {
     return null;
   }
-  const defaultProfile = config.defaultToolsetProfile ?? 'sre-ro';
+  const staticDefaultProfile = config.defaultToolsetProfile ?? 'sre-ro';
   return (
-    tryAuthenticateScopedFile(credential, config, defaultProfile) ??
-    tryAuthenticateJwt(credential, config, defaultProfile) ??
-    tryAuthenticateStaticBearer(credential, config, defaultProfile)
+    tryAuthenticateScopedFile(credential, config, 'sre-ro') ??
+    tryAuthenticateJwt(credential, config, 'sre-ro') ??
+    tryAuthenticateStaticBearer(credential, config, staticDefaultProfile)
   );
 }

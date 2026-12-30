@@ -3,6 +3,8 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { NpmSecurityError } from './errors.js';
+import { assertNoSymlinkPathComponent } from './fileGuard.js';
 import { redactErrorMessage, redactOutbound } from './redactor.js';
 
 export interface RateLimitOptions {
@@ -32,6 +34,54 @@ function pruneExpiredKeys(map: Map<string, number[]>, cutoff: number): void {
   }
 }
 
+function peekOldestTimestamp(map: Map<string, number[]>): number {
+  const step = map.values().next();
+  if (step.done) {
+    return Number.POSITIVE_INFINITY;
+  }
+  return step.value[0] ?? Number.POSITIVE_INFINITY;
+}
+
+function evictFirstEntry(map: Map<string, number[]>): void {
+  const step = map.keys().next();
+  if (!step.done) {
+    map.delete(step.value);
+  }
+}
+
+function refreshBucketEntry(map: Map<string, number[]>, key: string, recent: number[]): void {
+  map.delete(key);
+  map.set(key, recent);
+}
+
+function trimExistingBucket(
+  map: Map<string, number[]>,
+  key: string,
+  existing: readonly number[],
+  cutoff: number
+): number[] {
+  const active = existing.filter((ts) => ts > cutoff);
+  if (active.length === 0) {
+    map.delete(key);
+  } else if (active.length < existing.length) {
+    map.set(key, active);
+  }
+  return active;
+}
+
+function needsNewKey(map: Map<string, number[]>, key: string, slots: number): number {
+  return slots > 0 && !map.has(key) ? 1 : 0;
+}
+
+interface DualPlan {
+  readonly clientKey: string;
+  readonly now: number;
+  readonly rSlots: number;
+  readonly mSlots: number;
+  readonly recentReads: number[];
+  readonly recentMuts: number[];
+}
+
 export class HttpSlidingWindowRateLimiter {
   private readonly maxReads: number;
   private readonly maxMutations: number;
@@ -51,18 +101,8 @@ export class HttpSlidingWindowRateLimiter {
     this.nowMs = cfg.nowMs;
   }
 
-  private selectBucket(isMutation: boolean): {
-    readonly map: Map<string, number[]>;
-    readonly limit: number;
-  } {
-    return isMutation
-      ? { map: this.mutationBuckets, limit: this.maxMutations }
-      : { map: this.readBuckets, limit: this.maxReads };
-  }
-
   private maybeSweep(now: number, cutoff: number): void {
-    const totalKeys = this.readBuckets.size + this.mutationBuckets.size;
-    if (now - this.lastSweepMs < this.windowMs && totalKeys < this.maxTrackedKeys) {
+    if (now - this.lastSweepMs < this.windowMs) {
       return;
     }
     this.lastSweepMs = now;
@@ -70,24 +110,85 @@ export class HttpSlidingWindowRateLimiter {
     pruneExpiredKeys(this.mutationBuckets, cutoff);
   }
 
+  private evictForCapacity(incomingNewKeys: number): void {
+    while (this.getTrackedKeyCount() + incomingNewKeys > this.maxTrackedKeys) {
+      const readTs = peekOldestTimestamp(this.readBuckets);
+      const mutTs = peekOldestTimestamp(this.mutationBuckets);
+      evictFirstEntry(readTs <= mutTs ? this.readBuckets : this.mutationBuckets);
+    }
+  }
+
+  private getActiveTimestamps(
+    map: Map<string, number[]>,
+    clientKey: string,
+    cutoff: number
+  ): number[] {
+    const existing = map.get(clientKey);
+    return existing ? trimExistingBucket(map, clientKey, existing, cutoff) : [];
+  }
+
+  private readRecentIfNeeded(
+    map: Map<string, number[]>,
+    clientKey: string,
+    slots: number,
+    cutoff: number
+  ): number[] {
+    return slots > 0 ? this.getActiveTimestamps(map, clientKey, cutoff) : [];
+  }
+
+  private fitsCapacity(plan: DualPlan): boolean {
+    return (
+      plan.recentReads.length + plan.rSlots <= this.maxReads &&
+      plan.recentMuts.length + plan.mSlots <= this.maxMutations
+    );
+  }
+
+  private commitDualPlan(plan: DualPlan): void {
+    const needed =
+      needsNewKey(this.readBuckets, plan.clientKey, plan.rSlots) +
+      needsNewKey(this.mutationBuckets, plan.clientKey, plan.mSlots);
+    this.evictForCapacity(needed);
+    if (plan.rSlots > 0) {
+      appendSlots(plan.recentReads, plan.now, plan.rSlots);
+      refreshBucketEntry(this.readBuckets, plan.clientKey, plan.recentReads);
+    }
+    if (plan.mSlots > 0) {
+      appendSlots(plan.recentMuts, plan.now, plan.mSlots);
+      refreshBucketEntry(this.mutationBuckets, plan.clientKey, plan.recentMuts);
+    }
+  }
+
   getTrackedKeyCount(): number {
     return this.readBuckets.size + this.mutationBuckets.size;
   }
 
-  allow(clientKey: string, isMutation = false, cost = 1): boolean {
-    const { map, limit } = this.selectBucket(isMutation);
+  allowDual(clientKey: string, readCost: number, mutationCost: number): boolean {
+    const rSlots = Math.max(0, Math.floor(readCost));
+    const mSlots = Math.max(0, Math.floor(mutationCost));
+    if (rSlots === 0 && mSlots === 0) {
+      return true;
+    }
     const now = this.nowMs();
     const cutoff = now - this.windowMs;
     this.maybeSweep(now, cutoff);
-    const recent = (map.get(clientKey) ?? []).filter((ts) => ts > cutoff);
-    const slots = Math.max(1, Math.floor(cost));
-    if (recent.length + slots > limit) {
-      map.set(clientKey, recent);
+    const plan: DualPlan = {
+      clientKey,
+      now,
+      rSlots,
+      mSlots,
+      recentReads: this.readRecentIfNeeded(this.readBuckets, clientKey, rSlots, cutoff),
+      recentMuts: this.readRecentIfNeeded(this.mutationBuckets, clientKey, mSlots, cutoff),
+    };
+    if (!this.fitsCapacity(plan)) {
       return false;
     }
-    appendSlots(recent, now, slots);
-    map.set(clientKey, recent);
+    this.commitDualPlan(plan);
     return true;
+  }
+
+  allow(clientKey: string, isMutation = false, cost = 1): boolean {
+    const slots = Math.max(1, Math.floor(cost));
+    return isMutation ? this.allowDual(clientKey, 0, slots) : this.allowDual(clientKey, slots, 0);
   }
 }
 
@@ -111,30 +212,54 @@ export interface HttpAuditRecord {
   readonly error?: string;
 }
 
-export type AuditSinkFn = (record: HttpAuditRecord) => void;
-
-function openAppend0600NoFollow(filePath: string): number {
-  const flags =
-    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW;
-  const fd = fs.openSync(filePath, flags, 0o600);
-  fs.fchmodSync(fd, 0o600);
-  return fd;
+export interface AuditSinkFn {
+  (record: HttpAuditRecord): void;
+  readonly flush?: () => Promise<void>;
 }
 
-export function createNdjsonAuditSink(filePath: string): AuditSinkFn {
+const AUDIT_APPEND_FLAGS =
+  fs.constants.O_WRONLY |
+  fs.constants.O_CREAT |
+  fs.constants.O_APPEND |
+  fs.constants.O_NOFOLLOW |
+  fs.constants.O_NONBLOCK;
+
+async function appendNdjsonLine0600(resolved: string, dir: string, line: string): Promise<void> {
+  assertNoSymlinkPathComponent(dir);
+  const fh = await fs.promises.open(resolved, AUDIT_APPEND_FLAGS, 0o600);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new NpmSecurityError(
+        `Audit log target is not a regular file: ${resolved}`,
+        'NOT_A_FILE'
+      );
+    }
+    await fh.chmod(0o600);
+    await fh.writeFile(line, 'utf8');
+  } finally {
+    await fh.close();
+  }
+}
+
+export function createNdjsonAuditSink(
+  filePath: string,
+  onError?: (err: unknown) => void
+): AuditSinkFn {
   const resolved = path.resolve(filePath);
   const dir = path.dirname(resolved);
+  assertNoSymlinkPathComponent(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return (record: HttpAuditRecord) => {
-    const safe = redactOutbound(record);
-    const line = `${JSON.stringify(safe)}\n`;
-    const fd = openAppend0600NoFollow(resolved);
-    try {
-      fs.writeFileSync(fd, line, 'utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
+  let queue: Promise<void> = Promise.resolve();
+  const emit = (record: HttpAuditRecord): void => {
+    const line = `${JSON.stringify(redactOutbound(record))}\n`;
+    queue = queue
+      .then(() => appendNdjsonLine0600(resolved, dir, line))
+      .catch((err: unknown) => {
+        onError?.(err);
+      });
   };
+  return Object.assign(emit, { flush: () => queue });
 }
 
 export function formatRedactedErrorLog(err: unknown): string {

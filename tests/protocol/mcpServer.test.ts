@@ -187,6 +187,18 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       expect(tools.tools.length).toBe(24);
       expect(tools.tools.every((t) => !t.name.startsWith('npm_plan_'))).toBe(true);
 
+      // Verify MCP tool annotations (RO_LOCAL vs RO_OPEN_WORLD)
+      const listHostsMeta = tools.tools.find((t) => t.name === 'npm_list_proxy_hosts');
+      expect(listHostsMeta?.annotations).toEqual({
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+      const searchDocsMeta = tools.tools.find((t) => t.name === 'npm_search_docs');
+      expect(searchDocsMeta?.annotations?.openWorldHint).toBe(true);
+      expect(searchDocsMeta?.annotations?.readOnlyHint).toBe(true);
+
       const inst = await client.callTool({ name: 'npm_list_instances', arguments: {} });
       expect((inst.structuredContent as Record<string, unknown>).ok).toBe(true);
 
@@ -444,6 +456,17 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
     try {
       const tools = await client.listTools();
       expect(tools.tools.length).toBe(39);
+      const createProxyMeta = tools.tools.find((t) => t.name === 'npm_create_proxy_host');
+      expect(createProxyMeta?.annotations).toEqual({
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      });
+      const applyPlanMeta = tools.tools.find((t) => t.name === 'npm_apply_planned_change');
+      expect(applyPlanMeta?.annotations?.destructiveHint).toBe(true);
+      const dlCertMeta = tools.tools.find((t) => t.name === 'npm_download_certificate');
+      expect(dlCertMeta?.annotations?.destructiveHint).toBe(true);
 
       // REQ-032: S1 blocks creating proxy host, updating incoming domain, enabling protected host, or stream targeting NPM host
       const s1Create = await client.callTool({
@@ -776,7 +799,15 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
             id: 1,
             updates: {
               advanced_config: 'add_header X-Upd 1;',
-              locations: [{ path: '/a', advanced_config: 'add_header X-Loc 1;' }],
+              locations: [
+                {
+                  path: '/a',
+                  forward_scheme: 'http',
+                  forward_host: '10.0.0.9',
+                  forward_port: 8081,
+                  advanced_config: 'add_header X-Loc 1;',
+                },
+              ],
             },
           },
         });
@@ -912,10 +943,26 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
           name: 'npm_plan_destructive_change',
           arguments: { action: 'delete', resource_path: '/nginx/certificates', target_id: 1 },
         });
-        const certPlanId = (planCert.structuredContent as any).data.plan.planId as string;
+        const certPlan = (planCert.structuredContent as any).data.plan as {
+          planId: string;
+          approvalCode: string;
+        };
+        // REQ-036: Self-asserted explicit_approved=true and empty approval_code='' MUST be rejected in auto mode without elicitation!
+        const rejectedAutoSelf = await c2.callTool({
+          name: 'npm_apply_planned_change',
+          arguments: { plan_id: certPlan.planId, explicit_approved: true },
+        });
+        expect(rejectedAutoSelf.isError).toBe(true);
+        const rejectedEmptyCode = await c2.callTool({
+          name: 'npm_apply_planned_change',
+          arguments: { plan_id: certPlan.planId, approval_code: '' },
+        });
+        expect(rejectedEmptyCode.isError).toBe(true);
+
+        // Valid approval_code succeeds in auto mode
         const applyCert = await c2.callTool({
           name: 'npm_apply_planned_change',
-          arguments: { plan_id: certPlanId, explicit_approved: true },
+          arguments: { plan_id: certPlan.planId, approval_code: certPlan.approvalCode },
         });
         expect((applyCert.structuredContent as any).data.applied).toBe(true);
       } finally {
@@ -1044,46 +1091,53 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
           name: 'npm_update_proxy_host',
           arguments: { id: 1, updates: { caching_enabled: true } },
         });
+        expect(updRb.isError).toBe(true);
+        expect((updRb.structuredContent as any).ok).toBe(false);
+        expect((updRb.structuredContent as any).status).toBe('ERROR');
+        expect((updRb.structuredContent as any).data.applied).toBe(false);
         expect((updRb.structuredContent as any).data.rolledBack).toBe(true);
 
         const pDis = await rbSession.client.callTool({
           name: 'npm_plan_destructive_change',
           arguments: { action: 'disable', resource_path: '/nginx/proxy-hosts', target_id: 1 },
         });
+        const disPlan = (pDis.structuredContent as any).data.plan;
         const aDis = await rbSession.client.callTool({
           name: 'npm_apply_planned_change',
-          arguments: {
-            plan_id: (pDis.structuredContent as any).data.plan.planId,
-            explicit_approved: true,
-          },
+          arguments: { plan_id: disPlan.planId, approval_code: disPlan.approvalCode },
         });
+        expect(aDis.isError).toBe(true);
+        expect((aDis.structuredContent as any).ok).toBe(false);
+        expect((aDis.structuredContent as any).status).toBe('ERROR');
         expect((aDis.structuredContent as any).data.rolledBack).toBe(true);
 
         const pDel = await rbSession.client.callTool({
           name: 'npm_plan_destructive_change',
           arguments: { action: 'delete', resource_path: '/nginx/proxy-hosts', target_id: 1 },
         });
+        const delPlan = (pDel.structuredContent as any).data.plan;
         const aDel = await rbSession.client.callTool({
           name: 'npm_apply_planned_change',
-          arguments: {
-            plan_id: (pDel.structuredContent as any).data.plan.planId,
-            explicit_approved: true,
-          },
+          arguments: { plan_id: delPlan.planId, approval_code: delPlan.approvalCode },
         });
+        expect(aDel.isError).toBe(true);
+        expect((aDel.structuredContent as any).ok).toBe(false);
+        expect((aDel.structuredContent as any).status).toBe('ERROR');
         expect((aDel.structuredContent as any).data.rolledBack).toBe(true);
 
-        // Non-recreatable cert rollback surfaces rollbackError cleanly
+        // Non-recreatable cert rollback surfaces rollbackError cleanly with ok: false, status: 'ERROR'
         const pDelCert = await rbSession.client.callTool({
           name: 'npm_plan_destructive_change',
           arguments: { action: 'delete', resource_path: '/nginx/certificates', target_id: 1 },
         });
+        const delCertPlan = (pDelCert.structuredContent as any).data.plan;
         const aDelCert = await rbSession.client.callTool({
           name: 'npm_apply_planned_change',
-          arguments: {
-            plan_id: (pDelCert.structuredContent as any).data.plan.planId,
-            explicit_approved: true,
-          },
+          arguments: { plan_id: delCertPlan.planId, approval_code: delCertPlan.approvalCode },
         });
+        expect(aDelCert.isError).toBe(true);
+        expect((aDelCert.structuredContent as any).ok).toBe(false);
+        expect((aDelCert.structuredContent as any).status).toBe('ERROR');
         expect((aDelCert.structuredContent as any).data.rolledBack).toBe(false);
         expect((aDelCert.structuredContent as any).data.rollbackError).toContain('unsupported');
       } finally {
@@ -1091,6 +1145,374 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       }
     } finally {
       await close();
+    }
+  });
+
+  it('REQ-011, REQ-012, REQ-014, REQ-035 & REQ-036 tests profile/glob registration, LE RBAC/error propagation, drift refusal, auto elicitation, cert S1/dry_run, enable/upsert rollback & proxy update validation', async () => {
+    // 1. proxy-ops, tls-ops, and NPM_TOOLS_ALLOW / NPM_TOOLS_DENY registration
+    const proxyOps = await connectClient(new FakeNpmServer(), {
+      NPM_TOOLSET_PROFILE: 'proxy-ops',
+    });
+    try {
+      const names = (await proxyOps.client.listTools()).tools.map((t) => t.name);
+      expect(names).toContain('npm_create_proxy_host');
+      expect(names).toContain('npm_list_proxy_hosts');
+      expect(names).not.toContain('npm_request_certificate');
+      expect(names).not.toContain('npm_plan_destructive_change');
+    } finally {
+      await proxyOps.close();
+    }
+
+    const tlsOps = await connectClient(new FakeNpmServer(), { NPM_TOOLSET_PROFILE: 'tls-ops' });
+    try {
+      const names = (await tlsOps.client.listTools()).tools.map((t) => t.name);
+      expect(names).toContain('npm_request_certificate');
+      expect(names).toContain('npm_renew_certificate');
+      expect(names).not.toContain('npm_create_proxy_host');
+      expect(names).not.toContain('npm_plan_destructive_change');
+    } finally {
+      await tlsOps.close();
+    }
+
+    const globFiltered = await connectClient(new FakeNpmServer(), {
+      NPM_TOOLSET_PROFILE: 'full',
+      NPM_TOOLS_ALLOW: 'npm_list_*',
+      NPM_TOOLS_DENY: '*audit*',
+    });
+    try {
+      const names = (await globFiltered.client.listTools()).tools.map((t) => t.name);
+      expect(names.length).toBeGreaterThan(0);
+      expect(names.every((n) => n.startsWith('npm_list_'))).toBe(true);
+      expect(names).not.toContain('npm_list_audit_log');
+    } finally {
+      await globFiltered.close();
+    }
+
+    // 2. principalHasMutate=false refusal on npm_create_proxy_host_with_letsencrypt + inner ok:false propagation
+    const noMutFake = new FakeNpmServer();
+    const noMut = await connectClient(
+      noMutFake,
+      { NPM_TOOLSET_PROFILE: 'full', NPM_ALLOW_WRITES: 'true' },
+      { principalHasMutate: false }
+    );
+    try {
+      const leDenied = await noMut.client.callTool({
+        name: 'npm_create_proxy_host_with_letsencrypt',
+        arguments: {
+          domain_names: ['le-rbac.example.com'],
+          forward_scheme: 'http',
+          forward_host: '10.0.0.9',
+          forward_port: 8080,
+        },
+      });
+      expect((leDenied.structuredContent as any).status).toBe('REFUSED');
+      expect((leDenied.structuredContent as any).data.control).toBe('RBAC_MUTATE_DENIED');
+    } finally {
+      await noMut.close();
+    }
+
+    const leFailFake = new FakeNpmServer();
+    const leFailBaseFetch = leFailFake.createFetch();
+    const leFailSession = await connectClient(
+      leFailFake,
+      { NPM_TOOLSET_PROFILE: 'full', NPM_ALLOW_WRITES: 'true' },
+      {
+        customFetch: async (input, init) => {
+          const u = input instanceof URL ? input.toString() : '';
+          if (u.endsWith('/api/nginx/certificates') && init?.method === 'POST') {
+            return new Response(JSON.stringify({ error: { message: 'ACME challenge failed' } }), {
+              status: 400,
+            });
+          }
+          return leFailBaseFetch(input, init);
+        },
+      }
+    );
+    try {
+      const leErr = await leFailSession.client.callTool({
+        name: 'npm_create_proxy_host_with_letsencrypt',
+        arguments: {
+          domain_names: ['le-fail.example.com'],
+          forward_scheme: 'http',
+          forward_host: '10.0.0.9',
+          forward_port: 8080,
+        },
+      });
+      expect(leErr.isError).toBe(true);
+      expect((leErr.structuredContent as any).ok).toBe(false);
+      expect((leErr.structuredContent as any).status).toBe('ERROR');
+      expect((leErr.structuredContent as any).data.failed_step).toBe('create_certificate');
+    } finally {
+      await leFailSession.close();
+    }
+
+    // 3. End-to-end PLAN_SNAPSHOT_DRIFT refusal + approvalMode=auto real elicitation (accept & empty approval_code)
+    const driftFake = new FakeNpmServer();
+    const autoElicit = await connectClient(
+      driftFake,
+      {
+        NPM_TOOLSET_PROFILE: 'full',
+        NPM_ALLOW_WRITES: 'true',
+        NPM_APPROVAL_MODE: 'auto',
+      },
+      { elicitationDecision: 'accept-true' }
+    );
+    try {
+      // Plan -> mutate host #1 -> apply must fail with PLAN_SNAPSHOT_DRIFT
+      const pDrift = await autoElicit.client.callTool({
+        name: 'npm_plan_destructive_change',
+        arguments: { action: 'disable', resource_path: '/nginx/proxy-hosts', target_id: 1 },
+      });
+      const driftPlan = (pDrift.structuredContent as any).data.plan;
+      await autoElicit.client.callTool({
+        name: 'npm_update_proxy_host',
+        arguments: { id: 1, updates: { caching_enabled: true } },
+      });
+      const applyDrifted = await autoElicit.client.callTool({
+        name: 'npm_apply_planned_change',
+        arguments: { plan_id: driftPlan.planId, approval_code: driftPlan.approvalCode },
+      });
+      expect(applyDrifted.isError).toBe(true);
+      expect(JSON.stringify(applyDrifted)).toContain('changed after destructive plan creation');
+
+      // Fresh plan in auto mode with empty approval_code='' falls through to real elicitation and succeeds!
+      const pAuto = await autoElicit.client.callTool({
+        name: 'npm_plan_destructive_change',
+        arguments: { action: 'disable', resource_path: '/nginx/proxy-hosts', target_id: 1 },
+      });
+      const autoPlan = (pAuto.structuredContent as any).data.plan;
+      const applyAuto = await autoElicit.client.callTool({
+        name: 'npm_apply_planned_change',
+        arguments: { plan_id: autoPlan.planId, approval_code: '   ' },
+      });
+      expect((applyAuto.structuredContent as any).ok).toBe(true);
+      expect((applyAuto.structuredContent as any).data.applied).toBe(true);
+    } finally {
+      await autoElicit.close();
+    }
+
+    // 4. S1 on npm_request_certificate & npm_renew_certificate (protected dep, unattached protected cert, missing domain_names, dry_run & override)
+    const certFake = new FakeNpmServer();
+    certFake.certificates.set(3, {
+      id: 3,
+      provider: 'letsencrypt',
+      domain_names: ['npm.protected.local'],
+      expires_on: '2027-06-01T00:00:00.000Z',
+    });
+    certFake.certificates.set(4, { id: 4, provider: 'letsencrypt' });
+    const certSession = await connectClient(certFake, {
+      NPM_TOOLSET_PROFILE: 'full',
+      NPM_ALLOW_WRITES: 'true',
+    });
+    try {
+      const reqS1 = await certSession.client.callTool({
+        name: 'npm_request_certificate',
+        arguments: { domain_names: ['npm.protected.local'], dry_run: true },
+      });
+      expect((reqS1.structuredContent as any).status).toBe('REFUSED');
+      expect((reqS1.structuredContent as any).data.control).toBe('S1');
+
+      const renewDepS1 = await certSession.client.callTool({
+        name: 'npm_renew_certificate',
+        arguments: { id: 2 },
+      });
+      expect((renewDepS1.structuredContent as any).status).toBe('REFUSED');
+      expect((renewDepS1.structuredContent as any).data.control).toBe('S1');
+
+      const renewDomainS1 = await certSession.client.callTool({
+        name: 'npm_renew_certificate',
+        arguments: { id: 3 },
+      });
+      expect((renewDomainS1.structuredContent as any).status).toBe('REFUSED');
+      expect((renewDomainS1.structuredContent as any).data.control).toBe('S1');
+
+      const renewMalformedS1 = await certSession.client.callTool({
+        name: 'npm_renew_certificate',
+        arguments: { id: 4 },
+      });
+      expect((renewMalformedS1.structuredContent as any).status).toBe('REFUSED');
+      expect((renewMalformedS1.structuredContent as any).data.control).toBe('S1');
+
+      const renewDry = await certSession.client.callTool({
+        name: 'npm_renew_certificate',
+        arguments: { id: 1, dry_run: true },
+      });
+      expect((renewDry.structuredContent as any).status).toBe('DRY_RUN');
+    } finally {
+      await certSession.close();
+    }
+
+    const certOverrideSession = await connectClient(certFake, {
+      NPM_TOOLSET_PROFILE: 'full',
+      NPM_ALLOW_WRITES: 'true',
+      NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE: 'true',
+    });
+    try {
+      const renewOverridden = await certOverrideSession.client.callTool({
+        name: 'npm_renew_certificate',
+        arguments: { id: 2, dry_run: true },
+      });
+      expect((renewOverridden.structuredContent as any).status).toBe('DRY_RUN');
+    } finally {
+      await certOverrideSession.close();
+    }
+
+    // 5. npm_enable_host dry_run + prior-state rollback & finishResourceUpsert rollback (redirection-hosts & access-lists)
+    const opsFake = new FakeNpmServer();
+    opsFake.accessLists.set(2, {
+      id: 2,
+      name: 'Unattached Team',
+      satisfy_any: false,
+      pass_auth: false,
+      items: [{ username: 'u1', password: 'pw1' }],
+      clients: [{ address: '10.1.0.0/16', directive: 'allow' }],
+    });
+    opsFake.proxyHosts.get(1)!.enabled = false;
+    const opsBaseFetch = opsFake.createFetch();
+    let disableCalls = 0;
+    let failEnableCount = 2;
+    let failRedirPutOnce = true;
+    let failAlPutOnce = true;
+    const opsSession = await connectClient(
+      opsFake,
+      { NPM_TOOLSET_PROFILE: 'full', NPM_ALLOW_WRITES: 'true' },
+      {
+        customFetch: async (input, init) => {
+          const u = input instanceof URL ? input.toString() : '';
+          if (u.endsWith('/api/nginx/proxy-hosts/1/disable') && init?.method === 'POST') {
+            disableCalls += 1;
+          }
+          if (
+            u.endsWith('/api/nginx/proxy-hosts/1/enable') &&
+            init?.method === 'POST' &&
+            failEnableCount > 0
+          ) {
+            failEnableCount -= 1;
+            return new Response(JSON.stringify({ error: { message: 'enable fault' } }), {
+              status: 500,
+            });
+          }
+          if (
+            u.endsWith('/api/nginx/redirection-hosts/1') &&
+            init?.method === 'PUT' &&
+            failRedirPutOnce
+          ) {
+            failRedirPutOnce = false;
+            return new Response(JSON.stringify({ error: { message: 'redir put fault' } }), {
+              status: 500,
+            });
+          }
+          if (u.endsWith('/api/nginx/access-lists/2') && init?.method === 'PUT' && failAlPutOnce) {
+            failAlPutOnce = false;
+            return new Response(JSON.stringify({ error: { message: 'al put fault' } }), {
+              status: 500,
+            });
+          }
+          return opsBaseFetch(input, init);
+        },
+      }
+    );
+    try {
+      const enDry = await opsSession.client.callTool({
+        name: 'npm_enable_host',
+        arguments: { family: 'proxy-hosts', id: 1, dry_run: true },
+      });
+      expect((enDry.structuredContent as any).status).toBe('DRY_RUN');
+
+      // Disabled host #1 -> failed enable triggers /disable rollback
+      const enRbDisabled = await opsSession.client.callTool({
+        name: 'npm_enable_host',
+        arguments: { family: 'proxy-hosts', id: 1 },
+      });
+      expect(enRbDisabled.isError).toBe(true);
+      expect((enRbDisabled.structuredContent as any).ok).toBe(false);
+      expect((enRbDisabled.structuredContent as any).status).toBe('ERROR');
+      expect((enRbDisabled.structuredContent as any).data.rolledBack).toBe(true);
+      expect(disableCalls).toBe(1);
+
+      // Already-enabled host #1 -> failed enable does NOT wrongly call /disable
+      opsFake.proxyHosts.get(1)!.enabled = true;
+      const enRbEnabled = await opsSession.client.callTool({
+        name: 'npm_enable_host',
+        arguments: { family: 'proxy-hosts', id: 1 },
+      });
+      expect(enRbEnabled.isError).toBe(true);
+      expect((enRbEnabled.structuredContent as any).data.rolledBack).toBe(true);
+      expect(disableCalls).toBe(1);
+
+      // finishResourceUpsert rollback on redirection-hosts
+      const redirRb = await opsSession.client.callTool({
+        name: 'npm_upsert_redirection_host',
+        arguments: {
+          id: 1,
+          domain_names: ['old.example.com'],
+          forward_http_code: 302,
+          forward_scheme: 'https',
+          forward_domain_name: 'app.example.com',
+        },
+      });
+      expect(redirRb.isError).toBe(true);
+      expect((redirRb.structuredContent as any).ok).toBe(false);
+      expect((redirRb.structuredContent as any).status).toBe('ERROR');
+      expect((redirRb.structuredContent as any).data.rolledBack).toBe(true);
+
+      // finishResourceUpsert rollback on access-lists (fetches ?expand=items,clients & restores them!)
+      const alRb = await opsSession.client.callTool({
+        name: 'npm_upsert_access_list',
+        arguments: { id: 2, name: 'Should Rollback' },
+      });
+      expect(alRb.isError).toBe(true);
+      expect((alRb.structuredContent as any).ok).toBe(false);
+      expect((alRb.structuredContent as any).status).toBe('ERROR');
+      expect((alRb.structuredContent as any).data.rolledBack).toBe(true);
+      expect((opsFake.accessLists.get(2)?.clients as unknown[]).length).toBe(1);
+
+      // 6. Strict npm_update_proxy_host validation for domain_names, forward_*, advanced_config & locations
+      const invalidUpdatesList: Record<string, unknown>[] = [
+        { domain_names: 'not-an-array' },
+        { domain_names: [123] },
+        { forward_scheme: 123 },
+        { forward_scheme: 'ftp' },
+        { forward_host: 123 },
+        { forward_port: '8080' },
+        { advanced_config: 123 },
+        { locations: [null] },
+        { locations: 'bad' },
+        {
+          locations: [
+            {
+              path: '/../etc/passwd',
+              forward_scheme: 'http',
+              forward_host: '10.0.0.1',
+              forward_port: 80,
+            },
+          ],
+        },
+      ];
+      for (const badUpdates of invalidUpdatesList) {
+        const res = await opsSession.client.callTool({
+          name: 'npm_update_proxy_host',
+          arguments: { id: 1, updates: badUpdates },
+        });
+        expect(res.isError).toBe(true);
+        expect((res.structuredContent as any).status).toBe('ERROR');
+      }
+
+      // Valid forward_* update succeeds
+      const validUpd = await opsSession.client.callTool({
+        name: 'npm_update_proxy_host',
+        arguments: {
+          id: 1,
+          updates: {
+            forward_scheme: 'https',
+            forward_host: '10.0.0.9',
+            forward_port: 8443,
+          },
+        },
+      });
+      expect((validUpd.structuredContent as any).ok).toBe(true);
+    } finally {
+      await opsSession.close();
     }
   });
 });

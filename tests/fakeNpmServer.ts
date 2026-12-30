@@ -148,6 +148,85 @@ export class FakeNpmServer {
     this.settings.set('default-site', { id: 'default-site', name: 'Default Site', value: '404' });
   }
 
+  private buildPutDefaults(
+    resName: string,
+    existing: Record<string, unknown>
+  ): Record<string, unknown> {
+    const defaultsMap: Record<string, Record<string, unknown>> = {
+      'proxy-hosts': {
+        domain_names: [],
+        forward_scheme: 'http',
+        forward_host: '',
+        forward_port: 80,
+        certificate_id: 0,
+        ssl_forced: false,
+        hsts_enabled: false,
+        hsts_subdomains: false,
+        http2_support: false,
+        block_exploits: false,
+        caching_enabled: false,
+        allow_websocket_upgrade: false,
+        access_list_id: 0,
+        advanced_config: '',
+        enabled: true,
+        meta: {},
+        locations: [],
+      },
+      'redirection-hosts': {
+        domain_names: [],
+        forward_http_code: 301,
+        forward_scheme: 'auto',
+        forward_domain_name: '',
+        preserve_path: false,
+        certificate_id: 0,
+        ssl_forced: false,
+        hsts_enabled: false,
+        hsts_subdomains: false,
+        http2_support: false,
+        block_exploits: false,
+        advanced_config: '',
+        enabled: true,
+        meta: {},
+      },
+      'dead-hosts': {
+        domain_names: [],
+        certificate_id: 0,
+        ssl_forced: false,
+        hsts_enabled: false,
+        hsts_subdomains: false,
+        http2_support: false,
+        advanced_config: '',
+        enabled: true,
+        meta: {},
+      },
+      streams: {
+        incoming_port: 0,
+        forwarding_host: '',
+        forwarding_port: 0,
+        tcp_forwarding: false,
+        udp_forwarding: false,
+        certificate_id: 0,
+        enabled: true,
+        meta: {},
+      },
+      'access-lists': {
+        name: '',
+        satisfy_any: false,
+        pass_auth: false,
+        items: [],
+        clients: [],
+      },
+      certificates: {
+        provider: existing.provider ?? 'other',
+        nice_name: '',
+        domain_names: [],
+        expires_on: existing.expires_on,
+        meta: {},
+      },
+    };
+    return defaultsMap[resName] ?? {};
+  }
+
   private formatAccessList(
     raw: Record<string, unknown>,
     expandParam: string | null
@@ -454,6 +533,10 @@ export class FakeNpmServer {
           );
         }
         if (method === 'PUT') {
+          const existing = store.get(id);
+          if (!existing) {
+            return this.jsonResponse({ error: { message: 'Not found' } }, 404);
+          }
           const body = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as Record<
             string,
             unknown
@@ -464,11 +547,31 @@ export class FakeNpmServer {
               400
             );
           }
-          const updated = { ...(store.get(id) ?? {}), ...body, id };
+          const preserved: Record<string, unknown> = { id };
+          if ('created_on' in existing) {
+            preserved.created_on = existing.created_on;
+          }
+          if ('owner_user_id' in existing) {
+            preserved.owner_user_id = existing.owner_user_id;
+          }
+          const updated: Record<string, unknown> = {
+            ...this.buildPutDefaults(resName, existing),
+            ...body,
+            ...preserved,
+          };
+          if (resName === 'access-lists') {
+            const items = Array.isArray(updated.items) ? updated.items : [];
+            const clients = Array.isArray(updated.clients) ? updated.clients : [];
+            updated.item_count = items.length;
+            updated.client_count = clients.length;
+          }
           store.set(id, updated);
           return this.jsonResponse(updated, 200);
         }
         if (method === 'DELETE') {
+          if (!store.has(id)) {
+            return this.jsonResponse({ error: { message: 'Not found' } }, 404);
+          }
           store.delete(id);
           return this.jsonResponse(true, 200);
         }

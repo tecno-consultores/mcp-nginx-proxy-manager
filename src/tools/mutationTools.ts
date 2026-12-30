@@ -9,6 +9,7 @@ import {
   sanitizeCreatePayload,
   type MutableResourceKind,
 } from '../client/versionCompat.js';
+import { NpmValidationError } from '../security/errors.js';
 import { resolveConfinedOutputPath, writeAtomicFile0600 } from '../security/fileGuard.js';
 import {
   assertAccountMutationAllowed,
@@ -45,6 +46,7 @@ import {
   executeWithRollback,
   type HybridSafeModePlanner,
   type PlanApprovalInput,
+  type SafeRollbackReceipt,
   type SignedDestructivePlan,
 } from '../services/safeMode.js';
 import type { ToolExecutionOutput, ToolRuntimeContext, ToolSpec } from './readTools.js';
@@ -136,30 +138,94 @@ function buildProxyCreatePayload(
   };
 }
 
+function formatRollbackResult<T>(
+  summary: string,
+  receipt: SafeRollbackReceipt<T>
+): ToolExecutionOutput {
+  const data = receipt as unknown as Record<string, unknown>;
+  return receipt.applied ? { summary, data } : { ok: false, status: 'ERROR', summary, data };
+}
+
+function assertStringField(value: unknown, field: string): string {
+  if (typeof value !== 'string') {
+    throw new NpmValidationError(`${field} must be a string`);
+  }
+  return value;
+}
+
+function assertNumberField(value: unknown, field: string): number {
+  if (typeof value !== 'number') {
+    throw new NpmValidationError(`${field} must be a number`);
+  }
+  return value;
+}
+
+function isStringArray(raw: unknown): raw is string[] {
+  return Array.isArray(raw) && raw.every((item): item is string => typeof item === 'string');
+}
+
+function validateUpdateDomainNames(
+  ctx: ToolRuntimeContext,
+  client: ReturnType<ToolRuntimeContext['getClient']>,
+  id: number,
+  raw: unknown
+): void {
+  if (!isStringArray(raw)) {
+    throw new NpmValidationError('updates.domain_names must be a non-empty array of strings');
+  }
+  const domains = validateDomainNames(raw);
+  assertIncomingProtectedDomainsClear(
+    ctx.runtime,
+    client.config,
+    domains,
+    `PUT /nginx/proxy-hosts/${id}`
+  );
+}
+
+function validateUpdateLocations(raw: unknown): readonly z.infer<typeof locationSchema>[] {
+  const parsed = z.array(locationSchema).safeParse(raw);
+  if (!parsed.success) {
+    throw new NpmValidationError('updates.locations must be an array of valid location objects');
+  }
+  validateLocationsList(parsed.data);
+  return parsed.data;
+}
+
+function validateUpdateForwardFields(updates: Record<string, unknown>): void {
+  if (Object.hasOwn(updates, 'forward_scheme')) {
+    validateForwardScheme(assertStringField(updates.forward_scheme, 'updates.forward_scheme'));
+  }
+  if (Object.hasOwn(updates, 'forward_host')) {
+    validateHostOrIp(
+      assertStringField(updates.forward_host, 'updates.forward_host'),
+      'forward_host'
+    );
+  }
+  if (Object.hasOwn(updates, 'forward_port')) {
+    validatePort(assertNumberField(updates.forward_port, 'updates.forward_port'), 'forward_port');
+  }
+}
+
 function validateProxyUpdateFields(
   ctx: ToolRuntimeContext,
   client: ReturnType<ToolRuntimeContext['getClient']>,
   id: number,
   updates: Record<string, unknown>
-): void {
-  if (Array.isArray(updates.domain_names)) {
-    const domains = validateDomainNames(updates.domain_names as string[]);
-    assertIncomingProtectedDomainsClear(
-      ctx.runtime,
-      client.config,
-      domains,
-      `PUT /nginx/proxy-hosts/${id}`
-    );
+): {
+  readonly advancedConfig: string | undefined;
+  readonly locations: readonly z.infer<typeof locationSchema>[] | undefined;
+} {
+  if (Object.hasOwn(updates, 'domain_names')) {
+    validateUpdateDomainNames(ctx, client, id, updates.domain_names);
   }
-  if (typeof updates.forward_scheme === 'string') {
-    validateForwardScheme(updates.forward_scheme);
-  }
-  if (typeof updates.forward_host === 'string') {
-    validateHostOrIp(updates.forward_host, 'forward_host');
-  }
-  if (typeof updates.forward_port === 'number') {
-    validatePort(updates.forward_port, 'forward_port');
-  }
+  validateUpdateForwardFields(updates);
+  const advancedConfig = Object.hasOwn(updates, 'advanced_config')
+    ? assertStringField(updates.advanced_config, 'updates.advanced_config')
+    : undefined;
+  const locations = Object.hasOwn(updates, 'locations')
+    ? validateUpdateLocations(updates.locations)
+    : undefined;
+  return { advancedConfig, locations };
 }
 
 function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
@@ -221,15 +287,9 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       execute: async (ctx, args) => {
         const id = validatePositiveId(args.id as number, 'id');
         const updates = args.updates as Record<string, unknown>;
-        assertAdvancedConfigAllowed(
-          ctx.runtime,
-          typeof updates.advanced_config === 'string' ? updates.advanced_config : undefined,
-          Array.isArray(updates.locations)
-            ? (updates.locations as { advanced_config?: string }[])
-            : undefined
-        );
         const client = ctx.getClient(args.instance as string | undefined);
-        validateProxyUpdateFields(ctx, client, id, updates);
+        const { advancedConfig, locations } = validateProxyUpdateFields(ctx, client, id, updates);
+        assertAdvancedConfigAllowed(ctx.runtime, advancedConfig, locations);
         const live = await assertProtectedDomainsClear(client, ctx.runtime, 'proxy-hosts', id);
         if (args.dry_run === true) {
           return {
@@ -247,10 +307,10 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
             await client.updateResourceMerged('proxy-hosts', id, snap);
           },
         });
-        return {
-          summary: `Updated proxy host ${id} (applied=${receipt.applied}).`,
-          data: receipt as unknown as Record<string, unknown>,
-        };
+        return formatRollbackResult(
+          `Updated proxy host ${id} (applied=${receipt.applied}).`,
+          receipt
+        );
       },
     },
     {
@@ -280,22 +340,16 @@ function buildProxyOpsTools(planner: HybridSafeModePlanner): ToolSpec[] {
       name: 'npm_enable_host',
       title: 'Enable NPM Host or Stream',
       description:
-        'Re-enable a disabled proxy, redirection, dead host, or stream with S1 protection.',
+        'Re-enable a disabled proxy, redirection, dead host, or stream with S1 protection, dry_run preview, and prior-state rollback.',
       group: 'proxy-ops',
       annotations: WRITE_SAFE,
       inputSchema: {
         ...instanceOpt,
         family: z.enum(['proxy-hosts', 'redirection-hosts', 'dead-hosts', 'streams']),
         id: z.number().int().min(1),
+        dry_run: z.boolean().optional(),
       },
-      execute: async (ctx, args) => {
-        const id = validatePositiveId(args.id as number, 'id');
-        const family = args.family as HostFamily;
-        const client = assertMutationAuthorized(ctx, args.instance as string | undefined);
-        await assertProtectedDomainsClear(client, ctx.runtime, family, id);
-        await client.post(`/nginx/${family}/${id}/enable`);
-        return { summary: `Enabled ${family}/${id}.`, data: { family, id, enabled: true } };
-      },
+      execute: async (ctx, args) => executeEnableHostTool(ctx, args),
     },
     {
       name: 'npm_upsert_redirection_host',
@@ -546,20 +600,82 @@ async function executeCreateProxyWithLeTool(
   };
 }
 
-async function applyUpsertWrite(
+async function executeEnableHostTool(
+  ctx: ToolRuntimeContext,
+  args: Record<string, unknown>
+): Promise<ToolExecutionOutput> {
+  const id = validatePositiveId(args.id as number, 'id');
+  const family = args.family as HostFamily;
+  const client = ctx.getClient(args.instance as string | undefined);
+  const live = await assertProtectedDomainsClear(client, ctx.runtime, family, id);
+  if (args.dry_run === true) {
+    return {
+      status: 'DRY_RUN',
+      summary: `Dry-run preview for POST /nginx/${family}/${id}/enable.`,
+      data: { family, id, current: live },
+    };
+  }
+  assertMutationAuthorized(ctx, args.instance as string | undefined);
+  const receipt = await executeWithRollback({
+    takeSnapshot: () => Promise.resolve(live),
+    apply: async () => {
+      await client.post(`/nginx/${family}/${id}/enable`);
+      return { family, id, enabled: true };
+    },
+    rollback: async (snap) => {
+      if (!snap.enabled) {
+        await client.post(`/nginx/${family}/${id}/disable`);
+      }
+    },
+  });
+  return formatRollbackResult(`Enabled ${family}/${id} (applied=${receipt.applied}).`, receipt);
+}
+
+async function fetchUpsertSnapshot(
+  ctx: ToolRuntimeContext,
   client: ReturnType<ToolRuntimeContext['getClient']>,
   resource: MutableResourceKind,
-  id: number | undefined,
-  payload: Record<string, unknown>
-): Promise<ToolExecutionOutput> {
-  const res =
-    id !== undefined
-      ? await client.updateResourceMerged<Record<string, unknown>>(resource, id, payload)
-      : await client.post<Record<string, unknown>>(`/nginx/${resource}`, payload);
-  return {
-    summary: `${id !== undefined ? 'Updated' : 'Created'} ${resource}.`,
-    data: { result: res },
-  };
+  id: number
+): Promise<Record<string, unknown>> {
+  if (resource === 'access-lists') {
+    return client.get<Record<string, unknown>>(`/nginx/access-lists/${id}`, {
+      expand: 'items,clients',
+    });
+  }
+  return assertProtectedDomainsClear(client, ctx.runtime, resource, id);
+}
+
+async function applyUpsertWrite(opts: {
+  readonly client: ReturnType<ToolRuntimeContext['getClient']>;
+  readonly resource: MutableResourceKind;
+  readonly id: number | undefined;
+  readonly payload: Record<string, unknown>;
+  readonly snapshot: Record<string, unknown> | undefined;
+}): Promise<ToolExecutionOutput> {
+  if (opts.id === undefined) {
+    const created = await opts.client.post<Record<string, unknown>>(
+      `/nginx/${opts.resource}`,
+      opts.payload
+    );
+    return { summary: `Created ${opts.resource}.`, data: { result: created } };
+  }
+  const targetId = opts.id;
+  const receipt = await executeWithRollback({
+    takeSnapshot: () => Promise.resolve(opts.snapshot!),
+    apply: () =>
+      opts.client.updateResourceMerged<Record<string, unknown>>(
+        opts.resource,
+        targetId,
+        opts.payload
+      ),
+    rollback: async (snap) => {
+      await opts.client.updateResourceMerged(opts.resource, targetId, snap);
+    },
+  });
+  return formatRollbackResult(
+    `Updated ${opts.resource} ${targetId} (applied=${receipt.applied}).`,
+    receipt
+  );
 }
 
 async function finishResourceUpsert(
@@ -570,9 +686,8 @@ async function finishResourceUpsert(
 ): Promise<ToolExecutionOutput> {
   const id = args.id as number | undefined;
   const client = ctx.getClient(args.instance as string | undefined);
-  if (id !== undefined && resource !== 'access-lists') {
-    await assertProtectedDomainsClear(client, ctx.runtime, resource, id);
-  }
+  const snapshot =
+    id !== undefined ? await fetchUpsertSnapshot(ctx, client, resource, id) : undefined;
   if (args.dry_run === true) {
     return {
       status: 'DRY_RUN',
@@ -581,14 +696,21 @@ async function finishResourceUpsert(
     };
   }
   assertMutationAuthorized(ctx, args.instance as string | undefined);
-  return applyUpsertWrite(client, resource, id, payload);
+  return applyUpsertWrite({ client, resource, id, payload, snapshot });
 }
 
 async function executeRequestCertTool(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
   const client = ctx.getClient(args.instance as string | undefined);
+  const domains = validateDomainNames(args.domain_names as string[]);
+  assertIncomingProtectedDomainsClear(
+    ctx.runtime,
+    client.config,
+    domains,
+    'POST /nginx/certificates'
+  );
   const version = await client.getVersion();
   const payload = buildLetsEncryptPayload(version, {
-    domainNames: args.domain_names as string[],
+    domainNames: domains,
     ...pickOptionalLeArgs(args),
   });
   if (args.dry_run === true) {
@@ -601,6 +723,52 @@ async function executeRequestCertTool(ctx: ToolRuntimeContext, args: Record<stri
   assertMutationAuthorized(ctx, args.instance as string | undefined);
   const cert = await client.post<Record<string, unknown>>('/nginx/certificates', payload);
   return { summary: `Requested certificate ${String(cert.id)}.`, data: { certificate: cert } };
+}
+
+async function assertLiveCertDomainsClear(
+  client: ReturnType<ToolRuntimeContext['getClient']>,
+  runtime: ToolRuntimeContext['runtime'],
+  id: number
+): Promise<Record<string, unknown>> {
+  const liveCert = await client.get<Record<string, unknown>>(`/nginx/certificates/${id}`);
+  if (runtime.allowProtectedDomainOverride) {
+    return liveCert;
+  }
+  assertIncomingProtectedDomainsClear(
+    runtime,
+    client.config,
+    liveCert.domain_names,
+    `/nginx/certificates/${id}`
+  );
+  if (!Array.isArray(liveCert.domain_names)) {
+    throw new GuardrailRefusalError({
+      control: 'S1',
+      message: `Live /nginx/certificates/${id} object lacks domain_names; refusing fail-closed under S1.`,
+      remedy:
+        'Inspect certificates with npm_list_certificates, or set NPM_ALLOW_PROTECTED_DOMAIN_OVERRIDE=true if safe.',
+    });
+  }
+  return liveCert;
+}
+
+async function executeRenewCertTool(
+  ctx: ToolRuntimeContext,
+  args: Record<string, unknown>
+): Promise<ToolExecutionOutput> {
+  const id = validatePositiveId(args.id as number, 'id');
+  const client = ctx.getClient(args.instance as string | undefined);
+  await assertProtectedDependentsClear(client, ctx.runtime, 'certificates', id);
+  const liveCert = await assertLiveCertDomainsClear(client, ctx.runtime, id);
+  if (args.dry_run === true) {
+    return {
+      status: 'DRY_RUN',
+      summary: `Dry-run preview for POST /nginx/certificates/${id}/renew.`,
+      data: { id, certificate: liveCert },
+    };
+  }
+  assertMutationAuthorized(ctx, args.instance as string | undefined);
+  const cert = await client.post<Record<string, unknown>>(`/nginx/certificates/${id}/renew`);
+  return { summary: `Renewed certificate ${id}.`, data: { certificate: cert } };
 }
 
 async function executeDownloadCertTool(
@@ -655,16 +823,16 @@ function buildTlsOpsTools(): ToolSpec[] {
     {
       name: 'npm_renew_certificate',
       title: 'Renew Certificate',
-      description: "Renew an existing Let's Encrypt certificate by ID.",
+      description:
+        "Renew an existing Let's Encrypt certificate by ID with S1 protected-domain and dependency checks plus dry_run preview.",
       group: 'tls-ops',
       annotations: WRITE_SAFE,
-      inputSchema: { ...instanceOpt, id: z.number().int().min(1) },
-      execute: async (ctx, args) => {
-        const id = validatePositiveId(args.id as number, 'id');
-        const client = assertMutationAuthorized(ctx, args.instance as string | undefined);
-        const cert = await client.post<Record<string, unknown>>(`/nginx/certificates/${id}/renew`);
-        return { summary: `Renewed certificate ${id}.`, data: { certificate: cert } };
+      inputSchema: {
+        ...instanceOpt,
+        id: z.number().int().min(1),
+        dry_run: z.boolean().optional(),
       },
+      execute: async (ctx, args) => executeRenewCertTool(ctx, args),
     },
     {
       name: 'npm_test_http_challenge',
@@ -839,11 +1007,15 @@ async function tryElicitApproval(
   return ctx.elicitApproval(prompt);
 }
 
+function hasNonEmptyApprovalCode(args: Record<string, unknown>): boolean {
+  return typeof args.approval_code === 'string' && args.approval_code.trim().length > 0;
+}
+
 function shouldUseCodeOnlyPath(
   mode: ToolRuntimeContext['runtime']['approvalMode'],
   args: Record<string, unknown>
 ): boolean {
-  return mode === 'code-only' || (mode === 'auto' && typeof args.approval_code === 'string');
+  return mode === 'code-only' || (mode === 'auto' && hasNonEmptyApprovalCode(args));
 }
 
 async function resolveExplicitApproval(
@@ -851,15 +1023,11 @@ async function resolveExplicitApproval(
   plan: SignedDestructivePlan,
   args: Record<string, unknown>
 ): Promise<boolean | undefined> {
-  const mode = ctx.runtime.approvalMode;
-  if (shouldUseCodeOnlyPath(mode, args)) {
+  if (shouldUseCodeOnlyPath(ctx.runtime.approvalMode, args)) {
     return undefined;
   }
   const elicited = await tryElicitApproval(ctx, plan);
-  if (elicited !== null) {
-    return elicited;
-  }
-  return mode === 'auto' && args.explicit_approved === true;
+  return elicited ?? false;
 }
 
 async function buildPlanApprovalInput(
@@ -907,10 +1075,10 @@ async function executeApplyPlannedTool(
     targetId: plan.targetId,
     liveSnapshot,
   });
-  return {
-    summary: `Executed plan ${plan.planId}: ${plan.action} ${plan.resourcePath}/${plan.targetId} (applied=${receipt.applied}).`,
-    data: receipt as unknown as Record<string, unknown>,
-  };
+  return formatRollbackResult(
+    `Executed plan ${plan.planId}: ${plan.action} ${plan.resourcePath}/${plan.targetId} (applied=${receipt.applied}).`,
+    receipt
+  );
 }
 
 async function rollbackDeletedResource(
