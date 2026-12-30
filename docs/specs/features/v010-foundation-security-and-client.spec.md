@@ -45,5 +45,5 @@
 | REQ-006 | MUST | PASS | `src/client/circuitBreaker.ts:L14` | `tests/unit/npmClient.test.ts:L485` | Per-instance `CLOSED -> OPEN -> HALF_OPEN` circuit breaker |
 | REQ-007 | MUST | PASS | `src/client/versionCompat.ts:L237` | `tests/unit/npmClient.test.ts:L517` | Version detection `<2.13`/`>=2.17`, LE adapter, PUT merge mutex |
 | REQ-008 | MUST | PASS | `src/security/ssrfGuard.ts:L351` | `tests/security/ssrfGuard.test.ts:L117` | External HTTPS-only SSRF/DNS guard + `NPM_OFFLINE=true` |
-| REQ-009 | MUST | PASS | `src/logs/nginxLogReader.ts:L253` | `tests/unit/logsAndCli.test.ts:L58` | Native `v2.17+` REST logs + async streaming `O_NOFOLLOW` `log_dir` fallback `<2.17` |
-| REQ-010 | MUST | PASS | `src/cli.ts:L269` | `tests/unit/logsAndCli.test.ts:L232` | `QA-CLI-TTY-01` anti-hang + cleartext secret CLI flag rejection |
+| REQ-009 | MUST | PASS | `src/logs/nginxLogReader.ts:L253` | `tests/unit/logsAndCli.test.ts:L57` | Native `v2.17+` REST logs + async streaming `O_NOFOLLOW` `log_dir` fallback `<2.17` |
+| REQ-010 | MUST | PASS | `src/cli.ts:L269` | `tests/unit/logsAndCli.test.ts:L231` | `QA-CLI-TTY-01` anti-hang + cleartext secret CLI flag rejection |

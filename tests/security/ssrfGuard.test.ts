@@ -228,6 +228,8 @@ describe('REQ-008 & REQ-037: External SSRF Guard, Full IPv6 Blocking, Pinned DNS
     );
     expect(canonicalizeIpLiteral('example.com')).toBeNull();
     expect(canonicalizeIpLiteral('[::1')).toBeNull();
+    expect(canonicalizeIpLiteral('10.0.0.1%eth0')).toBeNull();
+    expect(canonicalizeIpLiteral('fe80::1%eth0')).toBe('fe80:0000:0000:0000:0000:0000:0000:0001');
   });
 
   it('REQ-008 & REQ-037 validates allowlisted docs, sitemap, NVD and npm registry URLs and rejects traversal/SSRF', () => {

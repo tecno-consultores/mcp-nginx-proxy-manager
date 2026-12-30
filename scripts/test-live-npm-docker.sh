@@ -57,26 +57,26 @@ echo "▶ [QA-11X] Creating isolated Docker bridge network ${NET_NAME}..."
 docker network create --internal "${NET_NAME}" >/dev/null
 
 echo "▶ [QA-11X] Starting ephemeral ${NPM_IMAGE} container..."
-docker run -d --rm --restart=no \
+INITIAL_ADMIN_PASSWORD="${ADMIN_PASS}" docker run -d --rm --restart=no \
   --name "${NPM_CTR}" \
   --network "${NET_NAME}" \
   --tmpfs /data:rw,size=128m \
   --tmpfs /etc/letsencrypt:rw,size=64m \
   -e "INITIAL_ADMIN_EMAIL=${ADMIN_EMAIL}" \
-  -e "INITIAL_ADMIN_PASSWORD=${ADMIN_PASS}" \
+  -e INITIAL_ADMIN_PASSWORD \
   -e "DISABLE_IPV6=true" \
   -e "IP_RANGES_FETCH_ENABLED=false" \
   "${NPM_IMAGE}" >/dev/null
 
 echo "▶ [QA-11X] Waiting for Nginx Proxy Manager /api readiness (up to 60s) and running live MCP E2E verification..."
-docker run --rm --restart=no \
+NPM_PASSWORD="${ADMIN_PASS}" docker run --rm --restart=no \
   --network "${NET_NAME}" \
   --security-opt=no-new-privileges:true --cap-drop=ALL \
   -u "${QA_UID}:${QA_GID}" \
   -e HOME=/tmp \
   -e "NPM_URL=http://${NPM_CTR}:81" \
   -e "NPM_EMAIL=${ADMIN_EMAIL}" \
-  -e "NPM_PASSWORD=${ADMIN_PASS}" \
+  -e NPM_PASSWORD \
   -e "NPM_ALLOW_WRITES=true" \
   -e "NPM_ALLOW_ACCOUNT_MUTATION=true" \
   -e "NPM_TOOLSET_PROFILE=full" \
@@ -220,6 +220,29 @@ docker run --rm --restart=no \
           const metText = await met.text();
           if (!metText.includes("mcp_npm_http_requests_total") || !metText.includes("npm_certificate_expiry_timestamp_seconds")) {
             throw new Error("Missing Prometheus metrics");
+          }
+          const mcpRes = await fetch(`${base}/mcp`, {
+            method: "POST",
+            headers: {
+              authorization: "Bearer live-it-secops-token-1234567890abcdef123",
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                clientInfo: { name: "live-http-it", version: "1.2.0" },
+              },
+            }),
+          });
+          if (mcpRes.status !== 200) throw new Error("Live HTTP POST /mcp failed: " + mcpRes.status);
+          const mcpText = await mcpRes.text();
+          if (!mcpText.includes("@sinfallas/mcp-nginx-proxy-manager")) {
+            throw new Error("Unexpected live HTTP POST /mcp payload: " + mcpText.slice(0, 200));
           }
         } finally {
           await httpRuntime.close();

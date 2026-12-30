@@ -122,8 +122,8 @@ function handleStaticSyncCommand(cmd: string, args: readonly string[], io: CliIo
   const syncMap: Readonly<Record<string, () => number>> = {
     'init-inventory': () => runInitInventoryCommand(args, io),
     'install-skill': () => runInstallSkillCommand(args, io),
-    'mcp-config': () => runMcpConfigCommand(io),
-    'print-config': () => runMcpConfigCommand(io),
+    'mcp-config': () => runMcpConfigCommand(io, io.deps?.homeDir),
+    'print-config': () => runMcpConfigCommand(io, io.deps?.homeDir),
     uninstall: () => runUninstallCommand(io),
     completion: () => runCompletionCommand(args, io),
   };
@@ -158,6 +158,7 @@ function runServeCheck(
   args: readonly string[],
   io: CliIo
 ): Promise<number> {
+  getFlagValue(args, '--host');
   parseOptionalPortFlag(args);
   loadRuntimeConfig(io.env);
   if (mode === 'http') {

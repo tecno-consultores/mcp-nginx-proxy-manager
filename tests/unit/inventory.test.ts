@@ -28,8 +28,8 @@ afterEach(() => {
   }
 });
 
-describe('REQ-001, REQ-002, REQ-031, REQ-032 & REQ-034: Config & Multi-Instance Fleet Inventory', () => {
-  it('REQ-001, REQ-031, REQ-032 & REQ-034 loads single-instance HTTP/HTTPS and v1.2.0 security env vars', () => {
+describe('REQ-001, REQ-002, REQ-031, REQ-032, REQ-034, REQ-035 & REQ-037: Config & Multi-Instance Fleet Inventory', () => {
+  it('REQ-001, REQ-031, REQ-032, REQ-034, REQ-035 & REQ-037 loads single-instance HTTP/HTTPS and v1.2.0 security env vars', () => {
     const httpCfg = loadRuntimeConfig({
       NPM_URL: 'http://192.168.1.50:81/api/',
       NPM_EMAIL: 'agent@example.com',
@@ -392,5 +392,35 @@ describe('REQ-001, REQ-002, REQ-031, REQ-032 & REQ-034: Config & Multi-Instance 
         name
       ).toThrow(NpmConfigError);
     }
+
+    // PA-R2F-02: Strict type validation on optional inventory fields & protected_domains
+    for (const [name, fieldYaml] of [
+      ['pd-str.yaml', 'protected_domains: "*.critical.example.com"'],
+      ['pd-num-item.yaml', 'protected_domains:\n      - 123'],
+      ['pd-blank-item.yaml', 'protected_domains:\n      - "   "'],
+      ['ca-num.yaml', 'tls_ca_file: 42'],
+      ['fp-arr.yaml', 'tls_fingerprint_sha256: [abc]'],
+      ['log-bool.yaml', 'log_dir: true'],
+      ['totp-num.yaml', 'totp_secret_env: 99'],
+      ['cfid-obj.yaml', 'cf_access_client_id_env: {}'],
+      ['cfsec-arr.yaml', 'cf_access_client_secret_env: []'],
+    ] as const) {
+      const yaml = `instances:\n  a:\n    url: http://127.0.0.1:81\n    email: a@b.com\n    password_env: OK_PASS\n    ${fieldYaml}\n`;
+      expect(
+        () => loadRuntimeConfig({ NPM_INVENTORY_FILE: writeInv(name, yaml), OK_PASS: 'pw' }),
+        name
+      ).toThrow(NpmConfigError);
+    }
+
+    // Blank optional string fields normalize cleanly to undefined
+    const blankExtras = loadRuntimeConfig({
+      NPM_INVENTORY_FILE: writeInv(
+        'blank-extras.yaml',
+        'instances:\n  a:\n    url: http://127.0.0.1:81\n    email: a@b.com\n    password_env: OK_PASS\n    tls_ca_file: "   "\n    log_dir: ""\n'
+      ),
+      OK_PASS: 'pw',
+    });
+    expect(blankExtras.instances.get('a')!.tlsCaFile).toBeUndefined();
+    expect(blankExtras.instances.get('a')!.logDir).toBeUndefined();
   });
 });

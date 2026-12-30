@@ -317,6 +317,8 @@ EOF
   [ "$status" -eq 0 ]
   grep -qx "build" "${tmp_logs}/qa.log"
   grep -qF "network create --internal" "${tmp_logs}/docker.log"
+  grep -qF -- "-e INITIAL_ADMIN_PASSWORD" "${tmp_logs}/docker.log"
+  grep -qF -- "-e NPM_PASSWORD" "${tmp_logs}/docker.log"
   grep -Eq "jc21/nginx-proxy-manager:2\.17\.1@sha256:[0-9a-f]{64}" "${tmp_logs}/docker.log"
   grep -qF "rm -f mcp-npm-live-npm-" "${tmp_logs}/docker.log"
   grep -qF "network rm mcp-npm-live-it-" "${tmp_logs}/docker.log"
@@ -324,6 +326,7 @@ EOF
   grep -qF 'structuredContent.data?.control !== "S7"' "${REPO_ROOT}/scripts/test-live-npm-docker.sh"
   grep -qF "mcp_npm_http_requests_total" "${REPO_ROOT}/scripts/test-live-npm-docker.sh"
   grep -qF "npm_certificate_expiry_timestamp_seconds" "${REPO_ROOT}/scripts/test-live-npm-docker.sh"
+  grep -qF 'method: "initialize"' "${REPO_ROOT}/scripts/test-live-npm-docker.sh"
 }
 
 @test "REQ-039 actualizar-grafos-graphify.sh skips rebuild cleanly when graph.json is newer and invokes offline docker on --force" {
@@ -398,8 +401,10 @@ EOF
   grep -qF "NODE_AUTH_TOKEN=\$(touch ${pwn_marker})" "${tmp_logs}/safe.env"
   grep -qF "MCP_GITHUB_TOKEN=gh-literal-token-value" "${tmp_logs}/safe.env"
   grep -qF -- "--proto '=https'" "${tmp_logs}/safe.argv"
+  grep -qF -- "--proto-redir '=https'" "${tmp_logs}/safe.argv"
   grep -qF -- "--tlsv1.2" "${tmp_logs}/safe.argv"
   grep -qF -- "--max-time 60" "${tmp_logs}/safe.argv"
+  ! grep -qF -- "-e MCP_MODE" "${tmp_logs}/safe.argv"
 
   rm -f "${tmp_repo}/.env"
   run env NPM_TOKEN="valid-npm-token" MCP_GITHUB_TOKEN="" PATH="${tmp_bin}:${PATH}" \

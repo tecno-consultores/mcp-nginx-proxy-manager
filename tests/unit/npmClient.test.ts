@@ -72,8 +72,8 @@ function makeFailingBodyResponse(status = 200): Response {
   return new Response(stream, { status });
 }
 
-describe('REQ-005..REQ-007, REQ-030 & REQ-036: Adaptive NpmClient, Binary ZIP, Circuit Breaker, TOTP & Compat', () => {
-  it('REQ-005 & REQ-036 coalesces logins, retries 401 on JSON & binary ZIP download, and hides JWT in toString/inspect', async () => {
+describe('REQ-005..REQ-007, REQ-031, REQ-034 & REQ-036: Adaptive NpmClient, Binary ZIP, Circuit Breaker, TOTP & Compat', () => {
+  it('REQ-005 & REQ-034 coalesces logins, retries 401 on JSON & binary ZIP download, and hides JWT in toString/inspect', async () => {
     const fake = new FakeNpmServer({ expireTokenOnce: true });
     const client = new NpmClient(baseInstance(), { fetchFn: fake.createFetch() });
     expect(client.toString()).toContain('[unauthenticated]');
@@ -147,7 +147,7 @@ describe('REQ-005..REQ-007, REQ-030 & REQ-036: Adaptive NpmClient, Binary ZIP, C
     await expect(noTotpClient.get('/nginx/proxy-hosts/1')).rejects.toThrow(NpmAuthError);
   });
 
-  it('REQ-005 & REQ-030 validates SHA-256 TOFU pinning, non-JSON login errors, and transport handling', async () => {
+  it('REQ-005 & REQ-031 validates SHA-256 TOFU pinning, non-JSON login errors, and transport handling', async () => {
     const pin = 'ab'.repeat(32);
     const matchingCert = { fingerprint256: 'AB:'.repeat(31) + 'AB' } as tls.PeerCertificate;
     const wrongCert = { fingerprint256: 'CD:'.repeat(31) + 'CD' } as tls.PeerCertificate;
@@ -604,7 +604,7 @@ describe('REQ-005..REQ-007, REQ-030 & REQ-036: Adaptive NpmClient, Binary ZIP, C
       clients: [{ address: '10.0.0.1', directive: 'allow' }],
     });
 
-    // REQ-035: sanitizeCreatePayload strips id/created_on/owner_user_id/enabled/nginx_online for rollback POST
+    // REQ-036: sanitizeCreatePayload strips id/created_on/owner_user_id/enabled/nginx_online for rollback POST
     const cleanCreate = sanitizeCreatePayload('proxy-hosts', {
       id: 1,
       created_on: '2026-01-01',

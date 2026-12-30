@@ -10,11 +10,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadRuntimeConfig } from '../../src/config/inventory.js';
-import { GuardrailRefusalError } from '../../src/security/guardrails.js';
 import { createNpmMcpServer } from '../../src/server/mcpServer.js';
-import { buildDualToolResult, buildExceptionToolResult } from '../../src/server/outputEnvelope.js';
-import { isToolVisible, matchesAnyGlob } from '../../src/server/toolProfiles.js';
-import { filterClientCollection } from '../../src/tools/collectionFilter.js';
+import type { CveCheckOptions } from '../../src/services/cveMatcher.js';
 import { FakeNpmServer } from '../fakeNpmServer.js';
 
 const tempDirs: string[] = [];
@@ -41,6 +38,7 @@ async function connectClient(
     readonly customFetch?: typeof fetch;
     readonly elicitationDecision?: 'accept-true' | 'accept-false' | 'decline' | 'cancel' | 'throw';
     readonly elicitationCapabilities?: Record<string, unknown>;
+    readonly cveOptions?: CveCheckOptions;
     readonly nowMs?: () => number;
   } = {}
 ) {
@@ -58,7 +56,7 @@ async function connectClient(
       ? {}
       : {
           tlsProbeFn: async () => ({ authorized: true, validTo: '2026-12-30T00:00:00.000Z' }),
-          cveOptions: { offlineMode: true },
+          cveOptions: extraOpts.cveOptions ?? { offlineMode: true },
           nowMs: extraOpts.nowMs ?? (() => Date.parse('2026-12-22T00:00:00.000Z')),
         }),
     ...(extraOpts.principalHasMutate !== undefined
@@ -104,78 +102,8 @@ async function connectClient(
   };
 }
 
-describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protocol Contract', () => {
-  it('REQ-014 filters tool visibility across 4 profiles, globs, collection filter, and output envelope errors', () => {
-    expect(matchesAnyGlob('npm_list_proxy_hosts', ['npm_list_*'])).toBe(true);
-    expect(matchesAnyGlob('npm_list_proxy_hosts', ['*_proxy_*'])).toBe(true);
-    expect(matchesAnyGlob('npm_list_proxy_hosts', ['npm_*_missing_*'])).toBe(false);
-    expect(matchesAnyGlob('ab_cd', ['ab*cd'])).toBe(true);
-    expect(matchesAnyGlob('ab_xy', ['ab*cd'])).toBe(false);
-    expect(matchesAnyGlob('xy_cd', ['ab*cd'])).toBe(false);
-    expect(matchesAnyGlob('a_b_a', ['a*b*b'])).toBe(false);
-    expect(matchesAnyGlob('npm_list_proxy_hosts', ['exact'])).toBe(false);
-    expect(matchesAnyGlob('npm_list_proxy_hosts', ['npm_list_proxy_hosts'])).toBe(true);
-    expect(
-      isToolVisible({
-        name: 'npm_create_proxy_host',
-        group: 'proxy-ops',
-        profile: 'sre-ro',
-        allow: [],
-        deny: [],
-      })
-    ).toBe(false);
-    expect(
-      isToolVisible({
-        name: 'npm_list_proxy_hosts',
-        group: 'sre-ro',
-        profile: 'sre-ro',
-        allow: ['npm_get_*'],
-        deny: [],
-      })
-    ).toBe(false);
-    expect(
-      isToolVisible({
-        name: 'npm_list_proxy_hosts',
-        group: 'sre-ro',
-        profile: 'sre-ro',
-        allow: ['npm_list_*'],
-        deny: ['*proxy*'],
-      })
-    ).toBe(false);
-
-    const filtered = filterClientCollection(
-      [{ id: 1 }, { id: 2, domain_names: ['ok.example.com'], enabled: 1 }],
-      { domain: 'ok.example.com', enabled: true }
-    );
-    expect(filtered.total).toBe(1);
-
-    const okEnv = buildDualToolResult({
-      ok: true,
-      tool: 'npm_test',
-      status: 'OK',
-      summary: 'all good',
-      data: { v: 1 },
-      warnings: [],
-    });
-    expect(okEnv.isError).toBeUndefined();
-    expect(okEnv.content).toHaveLength(1);
-    expect(JSON.parse(okEnv.content[0]!.text)).toEqual(okEnv.structuredContent);
-
-    const refEnv = buildExceptionToolResult(
-      'npm_test',
-      new GuardrailRefusalError({ control: 'S1', message: 'blocked', remedy: 'fix it' })
-    );
-    expect(refEnv.isError).toBeUndefined();
-    expect(refEnv.structuredContent.ok).toBe(false);
-    expect(refEnv.structuredContent.status).toBe('REFUSED');
-    expect(refEnv.structuredContent.data).toEqual({ control: 'S1', remedy: 'fix it' });
-
-    const nonErr = buildExceptionToolResult('npm_test', 'raw string error');
-    expect(nonErr.isError).toBe(true);
-    expect(nonErr.structuredContent.summary).toBe('raw string error');
-  });
-
-  it('REQ-014, REQ-019, REQ-031 & REQ-033 exercises sre-ro tools, NPM_OUTPUT_DIR confinement, npm:audit scope, resources & prompts', async () => {
+describe('REQ-014, REQ-019 & REQ-033..REQ-036: MCP SDK InMemoryTransport Protocol Contract', () => {
+  it('REQ-014, REQ-019, REQ-033 & REQ-034 exercises sre-ro tools, NPM_OUTPUT_DIR confinement, npm:audit scope, resources & prompts', async () => {
     const tmp = makeTempDir();
     const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
     const pubPath = path.join(tmp, 'baseline.pub.pem');
@@ -306,7 +234,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       });
       expect((apiDocDefault.structuredContent as Record<string, unknown>).ok).toBe(true);
 
-      // REQ-031: Config diff confined inside NPM_OUTPUT_DIR + NPM_BASELINE_PUBKEY_PATH fallback
+      // REQ-034: Config diff confined inside NPM_OUTPUT_DIR + NPM_BASELINE_PUBKEY_PATH fallback
       const goldenPath = path.join(tmp, 'golden.json');
       const saveG = await client.callTool({
         name: 'npm_diff_config',
@@ -375,6 +303,30 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         'Cannot override administrator-pinned NPM_BASELINE_PUBKEY_PATH'
       );
 
+      // Passing exact administrator-pinned NPM_BASELINE_PUBKEY_PATH outside NPM_OUTPUT_DIR succeeds
+      const extKeyDir = makeTempDir();
+      const extPubPath = path.join(extKeyDir, 'pinned-ext.pub.pem');
+      fs.writeFileSync(extPubPath, fs.readFileSync(pubPath), { mode: 0o600 });
+      const extPinSession = await connectClient(fake, {
+        NPM_OUTPUT_DIR: tmp,
+        NPM_BASELINE_PUBKEY_PATH: extPubPath,
+      });
+      try {
+        const diffExtPin = await extPinSession.client.callTool({
+          name: 'npm_diff_config',
+          arguments: {
+            mode: 'diff',
+            baseline_path: 'golden.json',
+            ed25519_public_key_path: extPubPath,
+            signature_file_path: 'golden.sig',
+          },
+        });
+        expect((diffExtPin.structuredContent as any).ok).toBe(true);
+        expect((diffExtPin.structuredContent as any).data.signatureVerified).toBe(true);
+      } finally {
+        await extPinSession.close();
+      }
+
       const auditLimited = await client.callTool({
         name: 'npm_list_audit_log',
         arguments: { limit: 1 },
@@ -425,6 +377,21 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         arguments: { days: 'invalid' },
       });
       expect(JSON.stringify(p2BadDays.messages)).toContain('window=30d');
+      const p2ZeroDays = await client.getPrompt({
+        name: 'sop_certificate_renewal_triage',
+        arguments: { days: '0' },
+      });
+      expect(JSON.stringify(p2ZeroDays.messages)).toContain('window=30d');
+      const p2HugeDays = await client.getPrompt({
+        name: 'sop_certificate_renewal_triage',
+        arguments: { days: '99999' },
+      });
+      expect(JSON.stringify(p2HugeDays.messages)).toContain('window=30d');
+      const p2ValidDays = await client.getPrompt({
+        name: 'sop_certificate_renewal_triage',
+        arguments: { days: '45' },
+      });
+      expect(JSON.stringify(p2ValidDays.messages)).toContain('window=45d');
       const p3 = await client.getPrompt({ name: 'sop_security_posture_audit', arguments: {} });
       expect(p3.messages.length).toBe(1);
       const p4 = await client.getPrompt({
@@ -489,7 +456,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       await noPinDiff.close();
     }
 
-    // REQ-031: Missing NPM_OUTPUT_DIR fails closed on local file tools
+    // REQ-034: Missing NPM_OUTPUT_DIR fails closed on local file tools
     const noOut = await connectClient(fake);
     try {
       const noOutSarif = await noOut.client.callTool({
@@ -500,9 +467,42 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
     } finally {
       await noOut.close();
     }
+
+    // Runtime NPM_OFFLINE=true takes strict precedence over cveOptions.offlineMode=false
+    let nvdFetchCalls = 0;
+    const offlineCve = await connectClient(
+      fake,
+      { NPM_OFFLINE: 'true' },
+      {
+        cveOptions: {
+          offlineMode: false,
+          dnsLookupFn: async () => [{ address: '104.21.10.5' }],
+          fetchFn: async () => {
+            nvdFetchCalls += 1;
+            return new Response(JSON.stringify({ vulnerabilities: [] }), { status: 200 });
+          },
+        },
+      }
+    );
+    try {
+      const cveRes = await offlineCve.client.callTool({
+        name: 'npm_check_cves',
+        arguments: { query_nvd: true },
+      });
+      const cveSc = cveRes.structuredContent as {
+        ok: boolean;
+        data: { offlineMode: boolean; nvdQueried: boolean };
+      };
+      expect(cveSc.ok).toBe(true);
+      expect(cveSc.data.offlineMode).toBe(true);
+      expect(cveSc.data.nvdQueried).toBe(false);
+      expect(nvdFetchCalls).toBe(0);
+    } finally {
+      await offlineCve.close();
+    }
   });
 
-  it('REQ-011, REQ-012, REQ-032, REQ-035 & REQ-036 exercises full profile mutations, S1/S6/S7/S8, partial upserts, ZIP cert export, and real MCP elicitation', async () => {
+  it('REQ-011, REQ-012 & REQ-034..REQ-036 exercises full profile mutations, S1/S6/S7/S8, partial upserts, ZIP cert export, and real MCP elicitation', async () => {
     const outDir = makeTempDir();
     const fake = new FakeNpmServer();
     const { client, close } = await connectClient(fake, {
@@ -526,7 +526,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       const dlCertMeta = tools.tools.find((t) => t.name === 'npm_download_certificate');
       expect(dlCertMeta?.annotations?.destructiveHint).toBe(true);
 
-      // REQ-032: S1 blocks creating proxy host, updating incoming domain, enabling protected host, or stream targeting NPM host
+      // REQ-035: S1 blocks creating proxy host, updating incoming domain, enabling protected host, or stream targeting NPM host
       const s1Create = await client.callTool({
         name: 'npm_create_proxy_host',
         arguments: {
@@ -597,6 +597,19 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       });
       expect((s1Refused.structuredContent as any).status).toBe('REFUSED');
 
+      // R3-PB-01: Direct enabled mutation via npm_update_proxy_host is refused fail-closed (must use Hybrid Safe Mode / npm_enable_host)
+      for (const enabledVal of [false, 0, true]) {
+        const directEnableRefused = await client.callTool({
+          name: 'npm_update_proxy_host',
+          arguments: { id: 1, updates: { enabled: enabledVal } },
+        });
+        expect((directEnableRefused.structuredContent as any).status).toBe('REFUSED');
+        expect((directEnableRefused.structuredContent as any).data.control).toBe(
+          'SAFE_MODE_REQUIRED'
+        );
+      }
+      expect(fake.proxyHosts.get(1)?.enabled).toBe(true);
+
       const updDry = await client.callTool({
         name: 'npm_update_proxy_host',
         arguments: { id: 1, updates: { caching_enabled: true }, dry_run: true },
@@ -609,7 +622,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       });
       expect((updLive.structuredContent as any).ok).toBe(true);
 
-      // One-shot LE, enable host, upserts (create + REQ-036 partial update preserving fields!), TLS ops
+      // One-shot LE, enable host, upserts (create + REQ-035 partial update preserving fields!), TLS ops
       const leDry = await client.callTool({
         name: 'npm_create_proxy_host_with_letsencrypt',
         arguments: {
@@ -648,7 +661,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         ).ok
       ).toBe(true);
 
-      // REQ-036: True partial update on existing redirection/dead/stream/access-list omitting create-required fields!
+      // REQ-035: True partial update on existing redirection/dead/stream/access-list omitting create-required fields!
       const partialRedir = await client.callTool({
         name: 'npm_upsert_redirection_host',
         arguments: { id: 1, ssl_forced: false },
@@ -709,6 +722,38 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
           ).structuredContent as any
         ).ok
       ).toBe(true);
+      // R3-PB-02: Partial stream update disabling the sole active protocol fails closed with STREAM_PROTOCOL
+      const disableSoleTcp = await client.callTool({
+        name: 'npm_upsert_stream',
+        arguments: { id: 1, tcp_forwarding: false },
+      });
+      expect((disableSoleTcp.structuredContent as any).status).toBe('REFUSED');
+      expect((disableSoleTcp.structuredContent as any).data.control).toBe('STREAM_PROTOCOL');
+
+      // Swapping TCP -> UDP atomically in one partial update is permitted
+      const swapTcpToUdp = await client.callTool({
+        name: 'npm_upsert_stream',
+        arguments: { id: 1, tcp_forwarding: false, udp_forwarding: true },
+      });
+      expect((swapTcpToUdp.structuredContent as any).ok).toBe(true);
+      expect((swapTcpToUdp.structuredContent as any).data.result.tcp_forwarding).toBe(false);
+      expect((swapTcpToUdp.structuredContent as any).data.result.udp_forwarding).toBe(true);
+
+      // Disabling the now-sole UDP protocol fails closed too
+      const disableSoleUdp = await client.callTool({
+        name: 'npm_upsert_stream',
+        arguments: { id: 1, udp_forwarding: false },
+      });
+      expect((disableSoleUdp.structuredContent as any).status).toBe('REFUSED');
+      expect((disableSoleUdp.structuredContent as any).data.control).toBe('STREAM_PROTOCOL');
+
+      // Re-enabling TCP while UDP is active, then disabling UDP while TCP stays active succeeds
+      const reEnableTcp = await client.callTool({
+        name: 'npm_upsert_stream',
+        arguments: { id: 1, tcp_forwarding: true },
+      });
+      expect((reEnableTcp.structuredContent as any).ok).toBe(true);
+
       const partialStream = await client.callTool({
         name: 'npm_upsert_stream',
         arguments: { id: 1, udp_forwarding: true },
@@ -718,6 +763,13 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       expect((partialStream.structuredContent as any).data.result.tcp_forwarding).toBe(true);
       expect((partialStream.structuredContent as any).data.result.udp_forwarding).toBe(true);
       expect((partialStream.structuredContent as any).data.result.certificate_id).toBe(1);
+      const dropUdpKeepTcp = await client.callTool({
+        name: 'npm_upsert_stream',
+        arguments: { id: 1, udp_forwarding: false },
+      });
+      expect((dropUdpKeepTcp.structuredContent as any).ok).toBe(true);
+      expect((dropUdpKeepTcp.structuredContent as any).data.result.tcp_forwarding).toBe(true);
+      expect((dropUdpKeepTcp.structuredContent as any).data.result.udp_forwarding).toBe(false);
       expect(
         (
           (
@@ -806,7 +858,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
       });
       expect((s6Refused.structuredContent as any).status).toBe('REFUSED');
 
-      // REQ-035: disable forbidden on /nginx/certificates and /nginx/access-lists
+      // REQ-036: disable forbidden on /nginx/certificates and /nginx/access-lists
       const disCert = await client.callTool({
         name: 'npm_plan_destructive_change',
         arguments: { action: 'disable', resource_path: '/nginx/certificates', target_id: 1 },
@@ -951,7 +1003,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
           ).status
         ).toBe('REFUSED');
 
-        // REQ-031 & REQ-036: S8 binary ZIP export writes 0600 ZIP inside NPM_OUTPUT_DIR
+        // REQ-034: S8 binary ZIP export writes 0600 ZIP inside NPM_OUTPUT_DIR
         const dlOk = await c2.callTool({
           name: 'npm_download_certificate',
           arguments: { id: 1, output_dir: 'certs' },
@@ -1050,7 +1102,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         await liveProxyAdv.close();
       }
 
-      // REQ-035: Real MCP protocol elicitation (accept-true, decline, transport error, unsupported client)
+      // REQ-036: Real MCP protocol elicitation (accept-true, decline, transport error, unsupported client)
       const elicitAccept = await connectClient(
         new FakeNpmServer(),
         {
@@ -1180,7 +1232,7 @@ describe('REQ-014, REQ-019 & REQ-031..REQ-036: MCP SDK InMemoryTransport Protoco
         await clockedSession.close();
       }
 
-      // REQ-035 & R2-PB-02: Rollback on update, disable (enabled vs already-disabled), & delete (exists vs 404 recreate vs probe error) + non-recreatable cert
+      // REQ-036 & R2-PB-02: Rollback on update, disable (enabled vs already-disabled), & delete (exists vs 404 recreate vs probe error) + non-recreatable cert
       const rbFake = new FakeNpmServer();
       const baseFetch = rbFake.createFetch();
       let failPutOnce = true;

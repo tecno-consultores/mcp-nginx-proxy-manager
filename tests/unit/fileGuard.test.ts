@@ -28,7 +28,7 @@ afterEach(() => {
   }
 });
 
-describe('REQ-002 & REQ-031: Secure File Guard (0600, Anti-Symlink, NPM_OUTPUT_DIR Confinement & Atomic Writes)', () => {
+describe('REQ-002, REQ-034 & REQ-037: Secure File Guard (0600, Anti-Symlink, NPM_OUTPUT_DIR Confinement & Atomic Writes)', () => {
   it('REQ-002 reads a valid 0600 regular file', () => {
     const dir = makeTempDir();
     const target = path.join(dir, 'secret.yaml');
@@ -37,7 +37,7 @@ describe('REQ-002 & REQ-031: Secure File Guard (0600, Anti-Symlink, NPM_OUTPUT_D
     expect(readSecureTextFile(target)).toBe('hello: world\n');
   });
 
-  it('REQ-002 rejects missing files, directories, symlinks, wide perms, and oversized files with exit code 6', () => {
+  it('REQ-002 & REQ-037 rejects missing files, directories, symlinks, wide perms, and oversized files with exit code 6', () => {
     const expectSecCode = (fn: () => unknown, code: string, msgRe: RegExp) => {
       try {
         fn();
@@ -112,7 +112,7 @@ describe('REQ-002 & REQ-031: Secure File Guard (0600, Anti-Symlink, NPM_OUTPUT_D
     expectSecCode(() => readSecureTextFile(fifoPath), 'NOT_A_FILE', /not a regular file/);
   });
 
-  it('REQ-031 confines paths strictly inside NPM_OUTPUT_DIR and writes atomic 0600 files/buffers with O_NOFOLLOW', () => {
+  it('REQ-034 confines paths strictly inside NPM_OUTPUT_DIR and writes atomic 0600 files/buffers with O_NOFOLLOW', () => {
     const root = makeTempDir();
     const outDir = path.join(root, 'output');
     const outsideFile = path.join(root, 'outside.json');

@@ -13,6 +13,15 @@ function sanitizePromptArg(value: string | undefined, fallback: string): string 
   return normalized.slice(0, 128);
 }
 
+function sanitizePromptDays(value: string | undefined): string {
+  const rawDays = sanitizePromptArg(value, '30');
+  if (!/^\d+$/.test(rawDays)) {
+    return '30';
+  }
+  const parsed = Number(rawDays);
+  return parsed >= 1 && parsed <= 3650 ? String(parsed) : '30';
+}
+
 function userPromptMessage(text: string) {
   return {
     messages: [{ role: 'user' as const, content: { type: 'text' as const, text } }],
@@ -55,8 +64,7 @@ export function registerNpmPrompts(server: McpServer): void {
       },
     },
     (args) => {
-      const rawDays = sanitizePromptArg(args.days, '30');
-      const days = /^\d+$/.test(rawDays) ? rawDays : '30';
+      const days = sanitizePromptDays(args.days);
       return userPromptMessage(
         `Run certificate renewal triage (window=${days}d):\n` +
           `1. Call npm_audit_expiring_certificates(days=${days}).\n` +

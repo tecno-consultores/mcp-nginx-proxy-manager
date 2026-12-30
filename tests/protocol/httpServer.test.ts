@@ -126,7 +126,7 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
     expect(normalizeRemoteIp('::1')).toBe('::1');
   });
 
-  it('REQ-020..REQ-023, REQ-033 & REQ-034 serves /healthz, RFC 9728, /metrics (npm:audit), shared planner & batch limits', async () => {
+  it('REQ-020..REQ-023, REQ-032 & REQ-033 serves /healthz, RFC 9728, /metrics (npm:audit), shared planner & batch limits', async () => {
     const fake = new FakeNpmServer();
     const auditRecords: HttpAuditRecord[] = [];
     const errors: string[] = [];
@@ -395,7 +395,7 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
       expect(allowedBatchRes.body).toContain('npm.protected.local');
       expect(allowedBatchRes.body).toContain('"proxy":2');
 
-      // REQ-034: Shared HybridSafeModePlanner across 2 separate stateless HTTP requests (plan -> apply)
+      // REQ-032: Shared HybridSafeModePlanner across 2 separate stateless HTTP requests (plan -> apply)
       const planHttp = await rawHttpRequest({
         port,
         method: 'POST',
@@ -445,7 +445,7 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
         )
       ).toBe(true);
 
-      // REQ-034: JSON-RPC batch charges mutation bucket for every mutation call in batch (exceeds 4 remaining -> 429)
+      // REQ-032: JSON-RPC batch charges mutation bucket for every mutation call in batch (exceeds 4 remaining -> 429)
       const batchMut = [1, 2, 3, 4].map((i) => ({
         jsonrpc: '2.0',
         id: 30 + i,
@@ -477,7 +477,7 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
     }
   });
 
-  it('REQ-021, REQ-022, REQ-033 & REQ-034 enforces viewer 403 on /metrics, static role/profile env, TTL cert collector & lifecycle', async () => {
+  it('REQ-021, REQ-022, REQ-032 & REQ-033 enforces viewer 403 on /metrics, static role/profile env, TTL cert collector & lifecycle', async () => {
     const fake = new FakeNpmServer();
     const baseEnv = {
       NPM_URL: 'http://npm.protected.local:81',
@@ -543,7 +543,7 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
     ).toBeUndefined();
     expect(loadHttpServerConfigFromEnv().port).toBe(3000);
 
-    // REQ-034: Lazy TTL single-flight fail-soft cert metrics collector
+    // REQ-032: Lazy TTL single-flight fail-soft cert metrics collector
     let clock = 100_000;
     const rt = loadRuntimeConfig(baseEnv);
     const certFake = new FakeNpmServer();
@@ -786,7 +786,7 @@ describe('REQ-020..REQ-023 & REQ-032..REQ-033: Hardened Stateless Streamable HTT
     await runningStdio.close();
   });
 
-  it('REQ-021..REQ-023 & REQ-033..REQ-034 verifies ES256/RS256 JWTs, viewer/secops mutate refusal, pre-auth 429, atomic mixed-batch quota & resilient auditSink flush', async () => {
+  it('REQ-021..REQ-023 & REQ-032..REQ-033 verifies ES256/RS256 JWTs, viewer/secops mutate refusal, pre-auth 429, atomic mixed-batch quota & resilient auditSink flush', async () => {
     const fake = new FakeNpmServer();
     const runtime = loadRuntimeConfig({
       NPM_URL: 'http://npm.protected.local:81',

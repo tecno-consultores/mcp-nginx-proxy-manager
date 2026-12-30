@@ -397,12 +397,11 @@ function resolveOptionalConfinedFile(
 }
 
 function resolveDiffPublicKey(ctx: ToolRuntimeContext, rawArg: unknown): string | undefined {
-  const argPubKey = resolveOptionalConfinedFile(ctx.runtime.outputDir, rawArg);
   const pinned = ctx.runtime.baselinePubkeyPath;
   if (pinned === undefined) {
-    return argPubKey;
+    return resolveOptionalConfinedFile(ctx.runtime.outputDir, rawArg);
   }
-  if (argPubKey !== undefined && argPubKey !== path.resolve(pinned)) {
+  if (typeof rawArg === 'string' && path.resolve(rawArg) !== path.resolve(pinned)) {
     throw new NpmSecurityError(
       'Cannot override administrator-pinned NPM_BASELINE_PUBKEY_PATH.',
       'PUBKEY_OVERRIDE_FORBIDDEN'
@@ -542,9 +541,9 @@ function buildDiagnosticsAndSecOpsTools(): ToolSpec[] {
         const v = await ctx.getClient(args.instance as string | undefined).getVersion();
         const verStr = `${v.major}.${v.minor}.${v.revision}`;
         const report = await checkNpmCves(verStr, {
+          ...ctx.cveOptions,
           offlineMode: ctx.runtime.offline,
           queryNvd: args.query_nvd === true,
-          ...ctx.cveOptions,
         });
         return {
           summary: `CVE check for NPM v${verStr}: ${report.matches.length} advisory match(es).`,

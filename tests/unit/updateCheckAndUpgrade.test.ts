@@ -245,8 +245,8 @@ describe('REQ-027..REQ-028: assertAllowedNpmRegistryUrl & probeNpmUpdateCheck', 
   });
 });
 
-describe('REQ-029 & REQ-037: Assisted upgrade command (npx cache pruning, pure JSON, anti-symlink, skill sync)', () => {
-  it('REQ-029 & REQ-037 prunes exclusive/shared npx caches, emits pure JSON on --dir --json, and supports --dir=<path>', async () => {
+describe('REQ-029, REQ-030 & REQ-037: Assisted upgrade command (npx cache pruning, pure JSON, anti-symlink, skill sync)', () => {
+  it('REQ-029 & REQ-030 prunes exclusive/shared npx caches, emits pure JSON on --dir --json, and supports --dir=<path>', async () => {
     const home = makeTempDir('mcp-npm-upg-home-');
     const customCache = path.join(home, 'custom-npm-cache');
     const npxRoot = path.join(customCache, '_npx');
@@ -320,7 +320,7 @@ describe('REQ-029 & REQ-037: Assisted upgrade command (npx cache pruning, pure J
     expect(dryReport.skills_synced).toBe(false);
     expect(fs.existsSync(exclHash)).toBe(true);
 
-    // REQ-037: Real apply with --dir + --json emits PURE parseable JSON on stdout (no prose mixed in!)
+    // REQ-030: Real apply with --dir + --json emits PURE parseable JSON on stdout (no prose mixed in!)
     const applyJsonIo = createIo({
       env: { NPM_CONFIG_CACHE: customCache, NPM_OFFLINE: 'true' },
       deps: { homeDir: home, currentVersion: '1.0.0' },

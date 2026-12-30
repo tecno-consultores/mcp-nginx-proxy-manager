@@ -205,6 +205,18 @@ function validateUpdateForwardFields(updates: Record<string, unknown>): void {
   }
 }
 
+function assertNoDirectEnabledUpdate(updates: Record<string, unknown>): void {
+  if (Object.hasOwn(updates, 'enabled')) {
+    throw new GuardrailRefusalError({
+      control: 'SAFE_MODE_REQUIRED',
+      message:
+        'Direct updates to proxy host "enabled" state are forbidden in npm_update_proxy_host.',
+      remedy:
+        'Use npm_enable_host to enable or npm_plan_destructive_change(action="disable") under Hybrid Safe Mode to disable.',
+    });
+  }
+}
+
 function validateProxyUpdateFields(
   ctx: ToolRuntimeContext,
   client: ReturnType<ToolRuntimeContext['getClient']>,
@@ -214,6 +226,7 @@ function validateProxyUpdateFields(
   readonly advancedConfig: string | undefined;
   readonly locations: readonly z.infer<typeof locationSchema>[] | undefined;
 } {
+  assertNoDirectEnabledUpdate(updates);
   if (Object.hasOwn(updates, 'domain_names')) {
     validateUpdateDomainNames(ctx, client, id, updates.domain_names);
   }
@@ -554,6 +567,53 @@ function validateOptionalStreamFields(
   }
 }
 
+function throwStreamProtocolRefusal(): never {
+  throw new GuardrailRefusalError({
+    control: 'STREAM_PROTOCOL',
+    message: 'At least one of tcp_forwarding or udp_forwarding must be true.',
+    remedy: 'Enable tcp_forwarding and/or udp_forwarding.',
+  });
+}
+
+function assertAnyProtocolEnabled(tcp: boolean, udp: boolean): void {
+  if (!tcp && !udp) {
+    throwStreamProtocolRefusal();
+  }
+}
+
+function hasExplicitStreamFlag(args: Record<string, unknown>, flag: boolean): boolean {
+  return args.tcp_forwarding === flag || args.udp_forwarding === flag;
+}
+
+function needsLiveStreamProtocolCheck(args: Record<string, unknown>): boolean {
+  return (
+    args.id !== undefined &&
+    hasExplicitStreamFlag(args, false) &&
+    !hasExplicitStreamFlag(args, true)
+  );
+}
+
+function resolveEffectiveBool(override: unknown, liveValue: unknown): boolean {
+  return typeof override === 'boolean' ? override : Boolean(liveValue);
+}
+
+async function assertEffectiveStreamProtocols(
+  client: ReturnType<ToolRuntimeContext['getClient']>,
+  args: Record<string, unknown>
+): Promise<void> {
+  if (args.tcp_forwarding === false && args.udp_forwarding === false) {
+    throwStreamProtocolRefusal();
+  }
+  if (!needsLiveStreamProtocolCheck(args)) {
+    return;
+  }
+  const live = await client.get<Record<string, unknown>>(`/nginx/streams/${Number(args.id)}`);
+  assertAnyProtocolEnabled(
+    resolveEffectiveBool(args.tcp_forwarding, live.tcp_forwarding),
+    resolveEffectiveBool(args.udp_forwarding, live.udp_forwarding)
+  );
+}
+
 async function executeStreamUpsert(ctx: ToolRuntimeContext, args: Record<string, unknown>) {
   assertCreateRequiredFields(
     args,
@@ -562,13 +622,7 @@ async function executeStreamUpsert(ctx: ToolRuntimeContext, args: Record<string,
   );
   const client = ctx.getClient(args.instance as string | undefined);
   validateOptionalStreamFields(ctx, client, args);
-  if (args.tcp_forwarding === false && args.udp_forwarding === false) {
-    throw new GuardrailRefusalError({
-      control: 'STREAM_PROTOCOL',
-      message: 'At least one of tcp_forwarding or udp_forwarding must be true.',
-      remedy: 'Enable tcp_forwarding and/or udp_forwarding.',
-    });
-  }
+  await assertEffectiveStreamProtocols(client, args);
   const base = pickDefinedFields(args, STREAM_FIELDS);
   const payload = args.id !== undefined ? base : { certificate_id: 0, meta: {}, ...base };
   return finishResourceUpsert(ctx, 'streams', args, payload);

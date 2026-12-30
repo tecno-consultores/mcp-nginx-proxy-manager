@@ -71,7 +71,7 @@ async function expectRefusalAsync(promise: Promise<unknown>, control: string): P
   }
 }
 
-describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
+describe('REQ-011, REQ-033 & REQ-035: S1-S8 Layered Guardrails Anti-Bypass Matrix', () => {
   it('REQ-011 matches protected domains with bidirectional wildcards while excluding apex', () => {
     expect(matchedProtectedDomains([' APP.CORP.NET. '], ['*.corp.net'])).toEqual(['*.corp.net']);
     expect(matchedProtectedDomains(['*.protected.local'], ['npm.protected.local'])).toEqual([
@@ -112,6 +112,13 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
       '/nginx/.',
       '/nginx/%2e%2e/tokens',
       '/%zz',
+      '/foo%3f/../tokens',
+      '/foo%23/../tokens',
+      '/tokens\\2fa',
+      '/tokens%5c2fa',
+      '/tok\tens',
+      '/nginx/.\t./tokens',
+      '/tokens%09',
     ]) {
       expectRefusal(() => assertNotTokenOracle(tokenBypass), 'D13');
     }
@@ -175,7 +182,18 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
     expect(() => assertAccountMutationAllowed(roRuntime, '/nginx/proxy-hosts')).not.toThrow();
     const accRuntime = makeRuntime({ NPM_ALLOW_ACCOUNT_MUTATION: 'true' });
     expect(() => assertAccountMutationAllowed(accRuntime, '/users/2')).not.toThrow();
-    for (const malformedS6 of ['/users/..', '/users/.', '/nginx/../users', '/%zz']) {
+    for (const malformedS6 of [
+      '/users/..',
+      '/users/.',
+      '/nginx/../users',
+      '/%zz',
+      '/foo%3f/../users/2',
+      '/foo%23/../settings/1',
+      '/users\\2',
+      '/users%5c2',
+      '/us\ters/2',
+      '/settings%0d/1',
+    ]) {
       expectRefusal(() => isAccountOrSettingsPath(malformedS6), 'S6');
       expectRefusal(() => assertAccountMutationAllowed(accRuntime, malformedS6), 'S6');
     }
@@ -187,7 +205,7 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
     ).not.toThrow();
   });
 
-  it('REQ-011 & REQ-032 enforces non-overridable S7 (including missing email) and complete S1 on create/update/streams/deps', async () => {
+  it('REQ-011 & REQ-035 enforces non-overridable S7 (including missing email) and complete S1 on create/update/streams/deps', async () => {
     const fake = new FakeNpmServer();
     const runtime = makeRuntime({ NPM_ALLOW_WRITES: 'true' });
     const inst = runtime.instances.get('default')!;
@@ -402,8 +420,8 @@ describe('REQ-011, REQ-032 & REQ-033: S1-S8 Layered Guardrails Anti-Bypass Matri
   });
 });
 
-describe('REQ-012, REQ-034 & REQ-035: Hybrid Safe Mode HMAC Planner, Drift Check, TTL Eviction & Rollback', () => {
-  it('REQ-012, REQ-034 & REQ-035 enforces >=32-char signingSecret, HMAC, TTL eviction, snapshot drift, and anti-replay', () => {
+describe('REQ-012, REQ-032 & REQ-036: Hybrid Safe Mode HMAC Planner, Drift Check, TTL Eviction & Rollback', () => {
+  it('REQ-012, REQ-032 & REQ-036 enforces >=32-char signingSecret, HMAC, TTL eviction, snapshot drift, and anti-replay', () => {
     expect(() => new HybridSafeModePlanner({ signingSecret: 'too-short' })).toThrow(
       NpmSecurityError
     );
@@ -464,7 +482,7 @@ describe('REQ-012, REQ-034 & REQ-035: Hybrid Safe Mode HMAC Planner, Drift Check
       expect((err as NpmSecurityError).message).toContain('HMAC');
     }
 
-    // REQ-035: Live snapshot drift between plan and apply rejected with PLAN_SNAPSHOT_DRIFT
+    // REQ-036: Live snapshot drift between plan and apply rejected with PLAN_SNAPSHOT_DRIFT
     try {
       planner.verifyAndConsume(plan, {
         approvalMode: 'code-only',
@@ -523,7 +541,7 @@ describe('REQ-012, REQ-034 & REQ-035: Hybrid Safe Mode HMAC Planner, Drift Check
       expect((err as NpmSecurityError).message).toContain('consumed');
     }
 
-    // REQ-034: TTL eviction prunes both expired plans and consumed nonces
+    // REQ-032: TTL eviction prunes both expired plans and consumed nonces
     clock += 400_000;
     planner.pruneExpired(clock);
     expect(planner.getActivePlanCount()).toBe(0);

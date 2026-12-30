@@ -5,7 +5,7 @@ import type { NpmClient } from '../client/npmClient.js';
 import type { NpmInstanceConfig, RuntimeConfig } from '../config/inventory.js';
 import { NpmSecurityError } from './errors.js';
 import { canonicalizeIpLiteral } from './ipCidr.js';
-import { validateStrictUserId } from './validators.js';
+import { hasControlCharacters, validateStrictUserId } from './validators.js';
 
 export type HostFamily = 'proxy-hosts' | 'redirection-hosts' | 'dead-hosts' | 'streams';
 export type DependencyKind = 'certificates' | 'access-lists';
@@ -112,9 +112,22 @@ function hasDotPathSegment(collapsed: string): boolean {
   return collapsed.split('/').some((seg) => seg === '.' || seg === '..');
 }
 
+function assertNoUnsafeApiPathChars(value: string, apiPath: string, control: string): void {
+  if (hasControlCharacters(value) || value.includes('\\')) {
+    throw new GuardrailRefusalError({
+      control,
+      message: `Upstream path "${apiPath}" contains forbidden control characters or backslashes.`,
+      remedy: 'Use a canonical forward-slash NPM API path without control characters or "\\".',
+    });
+  }
+}
+
 function normalizeApiPath(apiPath: string, control: string): string {
-  const decoded = decodeApiPathSafely(apiPath.trim(), control);
-  const collapsed = stripQueryAndHash(decoded).replace(/\/+/g, '/');
+  const trimmed = apiPath.trim();
+  assertNoUnsafeApiPathChars(trimmed, apiPath, control);
+  const decoded = decodeApiPathSafely(stripQueryAndHash(trimmed), control);
+  assertNoUnsafeApiPathChars(decoded, apiPath, control);
+  const collapsed = decoded.replace(/\/+/g, '/');
   if (hasDotPathSegment(collapsed)) {
     throw new GuardrailRefusalError({
       control,

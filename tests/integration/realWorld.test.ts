@@ -290,8 +290,8 @@ function makeRealInstance(overrides: Partial<NpmInstanceConfig>): NpmInstanceCon
   };
 }
 
-describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, TLS TOFU, Sockets, HTTP & Trimodal L13)', () => {
-  it('REQ-038 executes real CLI subprocess via .bin symlink (--version, --help, upgrade --dir --json, export-compliance --from-snapshot)', () => {
+describe('REQ-025, REQ-030..REQ-032, REQ-037..REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, TLS TOFU, Sockets, HTTP & Trimodal L13)', () => {
+  it('REQ-025, REQ-030 & REQ-040 executes real CLI subprocess via .bin symlink (--version, --help, upgrade --dir --json, export-compliance --from-snapshot)', () => {
     const dir = makeTempDir('mcp-npm-bin-');
     const binDir = path.join(dir, '.bin');
     fs.mkdirSync(binDir, { recursive: true });
@@ -333,7 +333,7 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
     expect(fs.statSync(expJson.sarifPath).mode & 0o777).toBe(0o600);
   });
 
-  it('REQ-038 runs real StdioClientTransport subprocess against dist/cli.js serve --stdio and shuts down cleanly', async () => {
+  it('REQ-025, REQ-030 & REQ-040 runs real StdioClientTransport subprocess against dist/cli.js serve --stdio and shuts down cleanly', async () => {
     const fake = new FakeNpmServer();
     const npmSrv = await startHttpFakeNpmServer(fake);
     const transport = new StdioClientTransport({
@@ -451,7 +451,7 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
     }
   });
 
-  it('REQ-030 & REQ-038 probes real tls.createServer and terminates quickly on real TCP blackhole timeout', async () => {
+  it('REQ-037 & REQ-040 probes real tls.createServer and terminates quickly on real TCP blackhole timeout', async () => {
     const dir = makeTempDir('mcp-npm-probe-');
     const bundle = generateTestTlsBundle(dir);
 
@@ -533,7 +533,7 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
     }
   });
 
-  it('REQ-030 & REQ-038 triggers real AbortSignal.timeout on slow HTTP server and routes createPinnedDnsAgent strictly to pinned IP', async () => {
+  it('REQ-037 & REQ-040 triggers real AbortSignal.timeout on slow HTTP server and routes createPinnedDnsAgent strictly to pinned IP', async () => {
     const slowSrv = http.createServer((req, res) => {
       if (req.url === '/ping') {
         res.statusCode = 200;
@@ -572,7 +572,7 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
     }
   });
 
-  it('REQ-034 & REQ-038 runs multi-request StreamableHTTPClientTransport (plan->apply, concurrent PUT mutex, live /metrics cert gauge)', async () => {
+  it('REQ-032 & REQ-040 runs multi-request StreamableHTTPClientTransport (plan->apply, concurrent PUT mutex, live /metrics cert gauge)', async () => {
     const fake = new FakeNpmServer();
     const npmSrv = await startHttpFakeNpmServer(fake);
     const token = 'h'.repeat(40);
@@ -707,7 +707,7 @@ describe('REQ-038 & REQ-040: Real-World Offline Integration Suite (Subprocess, T
     }
   });
 
-  it('REQ-038 validates Trimodal L13 audit fixtures (Virgin empty, Nominal hardened, Degraded insecure) directly and via CLI export-compliance --from-snapshot', () => {
+  it('REQ-030, REQ-038 & REQ-040 validates Trimodal L13 audit fixtures (Virgin empty, Nominal hardened, Degraded insecure) directly and via CLI export-compliance --from-snapshot', () => {
     const nowMs = Date.parse('2026-12-22T00:00:00.000Z');
     const virginFixture = {
       version: { major: 2, minor: 17, revision: 1 },

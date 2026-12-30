@@ -21,6 +21,6 @@
 
 | REQ-ID | Priority | Status | Implementation | Verification Test | Notes |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| REQ-027 | MUST | PASS | `src/security/ssrfGuard.ts`, `src/cli/updateCheck.ts`, `src/cli/commands.ts` | `tests/unit/updateCheckAndUpgrade.test.ts` | Exact npm allowlist, 64 KiB cap, strict SemVer compare |
-| REQ-028 | MUST | PASS | `src/security/ssrfGuard.ts`, `src/cli/updateCheck.ts`, `src/cli/commands.ts` | `tests/unit/updateCheckAndUpgrade.test.ts` | Zero-egress offline skip, redacted fail-soft error, preserved exit code |
-| REQ-029 | MUST | PASS | `src/cli/upgrade.ts`, `src/cli.ts` | `tests/unit/updateCheckAndUpgrade.test.ts` | Anti-symlink `_npx` cache pruning, `--dry-run`/`--cache-only`/`--dir`/`--json`, reload notice |
+| REQ-027 | MUST | PASS | `src/security/ssrfGuard.ts:188`, `src/cli/updateCheck.ts:132`, `src/cli/commands.ts:333` | `tests/unit/updateCheckAndUpgrade.test.ts:62` | Exact npm allowlist, 64 KiB cap, strict SemVer compare |
+| REQ-028 | MUST | PASS | `src/security/ssrfGuard.ts:351`, `src/cli/updateCheck.ts:132`, `src/cli/commands.ts:333` | `tests/unit/updateCheckAndUpgrade.test.ts:62` | Zero-egress offline skip, redacted fail-soft error, preserved exit code |
+| REQ-029 | MUST | PASS | `src/cli/upgrade.ts:417`, `src/cli.ts:269` | `tests/unit/updateCheckAndUpgrade.test.ts:248` | Anti-symlink `_npx` cache pruning, `--dry-run`/`--cache-only`/`--dir`/`--json`, reload notice |

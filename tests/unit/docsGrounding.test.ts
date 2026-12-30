@@ -89,7 +89,7 @@ describe('REQ-013 & REQ-038: Official nginxproxymanager.com & OpenAPI Docs Groun
     expect(throwFallback.source).toBe('offline_fallback');
   });
 
-  it('REQ-013 & REQ-036 ignores non-HTTP OpenAPI keys (parameters/servers) and supports air-gap fallback', async () => {
+  it('REQ-013 & REQ-038 ignores non-HTTP OpenAPI keys (parameters/servers) and supports air-gap fallback', async () => {
     const cache = new DocsIndexCache();
     const localRes = await searchNpmDocs(
       cache,
@@ -169,7 +169,7 @@ describe('REQ-013 & REQ-038: Official nginxproxymanager.com & OpenAPI Docs Groun
     expect(blankSearch.results).toEqual([]);
   });
 
-  it('REQ-013 & REQ-036 strips leading HTML comments, extracts clean VitePress text, and throws NpmTransportError on HTTP 404', async () => {
+  it('REQ-013 & REQ-038 strips leading HTML comments, extracts clean VitePress text, and throws NpmTransportError on HTTP 404', async () => {
     const html = `<!-- leading build comment --><!doctype html><html><head><title>X</title><style>a{}</style></head><body><nav>Nav</nav><main><h1>Advanced Configuration\u200b</h1><p>Use Docker &amp; Secrets</p><script>alert(1)</script></main><aside>Side</aside></body></html>`;
     const text = extractReadableDocText(html);
     expect(text).toContain('Advanced Configuration');
@@ -209,7 +209,7 @@ describe('REQ-013 & REQ-038: Official nginxproxymanager.com & OpenAPI Docs Groun
     expect(trunc.truncated).toBe(true);
     expect(trunc.character_count).toBe(300);
 
-    // REQ-036: HTTP 404 raises NpmTransportError (status 404), NOT NpmSecurityError
+    // REQ-038: HTTP 404 raises NpmTransportError (status 404), NOT NpmSecurityError
     await expect(
       getNpmDocTopic(
         { doc_path_or_url: '/missing/' },

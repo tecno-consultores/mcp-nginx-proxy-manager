@@ -325,11 +325,36 @@ function parseProxyDefaults(raw: unknown, instanceId: string): ProxyDefaults {
   return assignDefinedProxyFields(parsed.data);
 }
 
-function parseStringArray(raw: unknown): string[] {
-  if (!Array.isArray(raw)) {
+function strictOptionalString(value: unknown, fieldLabel: string): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new NpmConfigError(`Invalid "${fieldLabel}" (expected string).`);
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function requireNonEmptyProtectedDomain(item: unknown, instanceId: string): string {
+  if (typeof item !== 'string' || item.trim().length === 0) {
+    throw new NpmConfigError(
+      `Invalid protected_domains entry in inventory instance "${instanceId}" (expected non-empty strings).`
+    );
+  }
+  return item.trim();
+}
+
+function parseStrictProtectedDomains(raw: unknown, instanceId: string): string[] {
+  if (raw === undefined) {
     return [];
   }
-  return raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  if (!Array.isArray(raw)) {
+    throw new NpmConfigError(
+      `Invalid protected_domains in inventory instance "${instanceId}" (expected string array).`
+    );
+  }
+  return raw.map((item) => requireNonEmptyProtectedDomain(item, instanceId));
 }
 
 interface OptionalInstanceExtras {
@@ -353,14 +378,32 @@ function pickOptionalExtras(
   return out;
 }
 
-function extractRecordExtras(raw: Record<string, unknown>, env: EnvMap): OptionalInstanceExtras {
+function extractRecordExtras(
+  raw: Record<string, unknown>,
+  env: EnvMap,
+  instanceId: string
+): OptionalInstanceExtras {
   return pickOptionalExtras({
-    totpSecret: readOptionalEnvRef(env, raw.totp_secret_env),
-    cfAccessClientId: readOptionalEnvRef(env, raw.cf_access_client_id_env),
-    cfAccessClientSecret: readOptionalEnvRef(env, raw.cf_access_client_secret_env),
-    tlsCaFile: optionalNonEmptyString(raw.tls_ca_file),
-    tlsFingerprintSha256: normalizeFingerprint(optionalNonEmptyString(raw.tls_fingerprint_sha256)),
-    logDir: optionalNonEmptyString(raw.log_dir),
+    totpSecret: readOptionalEnvRef(
+      env,
+      strictOptionalString(raw.totp_secret_env, `${instanceId}.totp_secret_env`)
+    ),
+    cfAccessClientId: readOptionalEnvRef(
+      env,
+      strictOptionalString(raw.cf_access_client_id_env, `${instanceId}.cf_access_client_id_env`)
+    ),
+    cfAccessClientSecret: readOptionalEnvRef(
+      env,
+      strictOptionalString(
+        raw.cf_access_client_secret_env,
+        `${instanceId}.cf_access_client_secret_env`
+      )
+    ),
+    tlsCaFile: strictOptionalString(raw.tls_ca_file, `${instanceId}.tls_ca_file`),
+    tlsFingerprintSha256: normalizeFingerprint(
+      strictOptionalString(raw.tls_fingerprint_sha256, `${instanceId}.tls_fingerprint_sha256`)
+    ),
+    logDir: strictOptionalString(raw.log_dir, `${instanceId}.log_dir`),
   });
 }
 
@@ -397,7 +440,7 @@ function buildInstanceFromRecord(
   const { baseUrl, host } = normalizeNpmUrl(optionalNonEmptyString(raw.url) ?? '');
   const email = validateEmail(optionalNonEmptyString(raw.email) ?? '');
   const password = readRequiredEnvRef(env, raw.password_env, `${id}.password_env`);
-  const instanceProtected = parseStringArray(raw.protected_domains);
+  const instanceProtected = parseStrictProtectedDomains(raw.protected_domains, id);
   return {
     hasExplicitProtected: instanceProtected.length > 0,
     instance: {
@@ -409,7 +452,7 @@ function buildInstanceFromRecord(
       allowWrites: raw.allow_writes === true,
       protectedDomains: mergeProtectedDomains(host, globalProtected, instanceProtected),
       proxyDefaults: parseProxyDefaults(raw.proxy_defaults, id),
-      ...extractRecordExtras(raw, env),
+      ...extractRecordExtras(raw, env, id),
     },
   };
 }

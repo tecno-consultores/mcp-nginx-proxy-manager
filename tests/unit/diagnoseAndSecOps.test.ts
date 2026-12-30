@@ -93,12 +93,12 @@ describe("REQ-015 & REQ-037: SRE Diagnostics, Metadata Probe Guard & One-Shot Le
     );
   });
 
-  it('REQ-015 & REQ-030 verifies live TLS deployment, validates port, and blocks cloud metadata/link-local targets', async () => {
+  it('REQ-015 & REQ-037 verifies live TLS deployment, validates port, and blocks cloud metadata/link-local targets', async () => {
     const fake = new FakeNpmServer();
     const { client } = makeClient(fake);
     const base = { certificateId: 1, domain: 'app.example.com', probeHost: '10.0.0.1' };
 
-    // REQ-030: Cloud metadata & link-local probe targets blocked; RFC 1918 LAN IPs allowed
+    // REQ-037: Cloud metadata & link-local probe targets blocked; RFC 1918 LAN IPs allowed
     await expect(
       verifyTlsDeployment(client, {
         ...base,
@@ -686,7 +686,7 @@ describe('REQ-016..REQ-018, REQ-034 & REQ-038: 21-Check Security Audit (NPM-SEC-
     });
     expect(verified.signatureVerified).toBe(true);
 
-    // REQ-031: Reject non-Ed25519 (RSA) public key PEM fail-closed
+    // REQ-034: Reject non-Ed25519 (RSA) public key PEM fail-closed
     const rsaPubPath = path.join(dir, 'rsa-pub.pem');
     fs.writeFileSync(rsaPubPath, TEST_RSA_PUB_PEM, {
       mode: 0o600,

@@ -70,8 +70,8 @@ function signJwt(
   return `${input}.${sig.toString('base64url')}`;
 }
 
-describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Limiter Eviction & NDJSON Audit', () => {
-  it('REQ-022 & REQ-030 evaluates IPv4/IPv6 CIDR matching and private/local IP checks accurately', () => {
+describe('REQ-021..REQ-023, REQ-032..REQ-033 & REQ-037: IP CIDR, JWT, RBAC 0600, Rate Limiter Eviction & NDJSON Audit', () => {
+  it('REQ-022 & REQ-037 evaluates IPv4/IPv6 CIDR matching and private/local IP checks accurately', () => {
     expect(isLocalOrPrivateIp('127.0.0.1')).toBe(true);
     expect(isLocalOrPrivateIp(' [::1] ')).toBe(true);
     expect(isLocalOrPrivateIp('10.20.30.40')).toBe(true);
@@ -363,7 +363,7 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
     ).toBe(ec.publicKey);
   });
 
-  it('REQ-021, REQ-033 & REQ-034 enforces fail-closed prepareHttpAuthConfig, static Bearer default viewer/sre-ro, 0600 RBAC YAML & JWT', () => {
+  it('REQ-021, REQ-032 & REQ-033 enforces fail-closed prepareHttpAuthConfig, static Bearer default viewer/sre-ro, 0600 RBAC YAML & JWT', () => {
     try {
       assertHttpAuthConfigured(undefined);
       expect.unreachable();
@@ -870,7 +870,14 @@ describe('REQ-021..REQ-023 & REQ-032..REQ-033: IP CIDR, JWT, RBAC 0600, Rate Lim
       MCP_HTTP_ALLOWED_CIDRS: '127.0.0.1, 10.0.0.0/8, ::1/128',
     });
     expect(validCfg.allowedClientCidrs).toEqual(['127.0.0.1', '10.0.0.0/8', '::1/128']);
-    for (const badCidrs of ['10.0.0.1/', '10.0.0.0/33', '::ffff:10.0.0.0/16', 'not-an-ip']) {
+    for (const badCidrs of [
+      '10.0.0.1/',
+      '10.0.0.0/33',
+      '::ffff:10.0.0.0/16',
+      '10.0.0.1%foo/8',
+      '127.0.0.1%eth0',
+      'not-an-ip',
+    ]) {
       expect(
         () => loadHttpServerConfigFromEnv({ MCP_HTTP_ALLOWED_CIDRS: badCidrs }),
         badCidrs

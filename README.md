@@ -69,7 +69,7 @@ NPM_OUTPUT_DIR=/tmp/mcp-npm-output \
   npx -y @sinfallas/mcp-nginx-proxy-manager serve --http
 ```
 
-For containerized deployments, `docker-compose.yml` works out-of-the-box with single-instance env vars (read-only rootfs, non-root UID `10001`, `/app/output` tmpfs, live `/healthz` `HEALTHCHECK`, and optional `config/npm-fleet.yaml` mount).
+For containerized deployments, `docker-compose.yml` works out-of-the-box with single-instance env vars or multi-instance `NPM_INVENTORY_FILE` fleet mode (read-only rootfs, non-root UID `10001`, immutable `0:0`-owned application files, `/app/output` `0700` / `nodev` tmpfs, `MCP_HTTP_PORT`-aware live `/healthz` `HEALTHCHECK`, and optional `config/npm-fleet.yaml` mount).
 
 ## 9-Subcommand Async CLI
 

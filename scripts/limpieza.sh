@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
       echo "Usage: ./scripts/limpieza.sh [--deep] [--include-reports]"
       echo "Default (L1): removes .stryker-tmp and *.tgz while preserving dist/ and reports/."
       echo "  --deep             Also remove dist/ compiled output."
-      echo "  --include-reports  Also remove coverage/, reports/, and target/."
+      echo "  --include-reports  Also remove coverage/ and reports/."
       exit 0
       ;;
     *)
@@ -41,7 +41,7 @@ if [ "${DEEP_CLEAN}" = true ]; then
   rm -rf "${REPO_ROOT}/dist"
 fi
 if [ "${INCLUDE_REPORTS}" = true ]; then
-  rm -rf "${REPO_ROOT}/coverage" "${REPO_ROOT}/reports" "${REPO_ROOT}/target"
+  rm -rf "${REPO_ROOT}/coverage" "${REPO_ROOT}/reports"
 fi
 
 echo "✅ [QA-11X] Workspace Level-1 caches cleaned."

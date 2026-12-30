@@ -13,7 +13,7 @@ import { PACKAGE_NAME, PACKAGE_VERSION } from '../../src/version.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
-describe('REQ-026 & REQ-041: Manifest Parity, SKILL.md Size Budget, Governance & OpenAPI Contract Guard', () => {
+describe('REQ-025, REQ-026, REQ-039 & REQ-041: Manifest Parity, Docker/Pack Contracts, Governance & OpenAPI Guard', () => {
   it('REQ-026 & REQ-041 maintains exact version, CALM v3.27, Stryker >=22 modules, and QA-11X governance parity', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
       name: string;
@@ -117,7 +117,7 @@ describe('REQ-026 & REQ-041: Manifest Parity, SKILL.md Size Budget, Governance &
     }
   });
 
-  it('REQ-039 verifies Dockerfile and docker-compose.yml hardening and HEALTHCHECK parity', () => {
+  it('REQ-025 & REQ-039 verifies Dockerfile and docker-compose.yml hardening and HEALTHCHECK parity', () => {
     const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'Dockerfile'), 'utf8');
     const runtimeMarker = 'AS runtime';
     const runtimeIdx = dockerfile.indexOf(runtimeMarker);

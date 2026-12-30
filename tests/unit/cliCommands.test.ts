@@ -120,6 +120,19 @@ describe('REQ-024 & REQ-030: Complete 9-Subcommand Async CLI Lifecycle, --from-s
     expect(await runCliAsync(['print-config'], printCfgIo.io)).toBe(EXIT_OK);
     expect(JSON.parse(printCfgIo.out.join('\n'))).toEqual(mcpCfgJson);
 
+    const customHomeMcpIo = createIo({ deps: { homeDir: '/custom-home-test' } });
+    expect(await runCliAsync(['mcp-config'], customHomeMcpIo.io)).toBe(EXIT_OK);
+    const customHomeMcpJson = JSON.parse(customHomeMcpIo.out.join('\n')) as {
+      mcpServers: Record<string, { env: Record<string, string> }>;
+    };
+    expect(customHomeMcpJson.mcpServers['nginx-proxy-manager']?.env.NPM_INVENTORY_FILE).toBe(
+      '/custom-home-test/.config/mcp-nginx-proxy-manager/npm-fleet.yaml'
+    );
+
+    const customHomePrintIo = createIo({ deps: { homeDir: '/custom-home-test' } });
+    expect(await runCliAsync(['print-config'], customHomePrintIo.io)).toBe(EXIT_OK);
+    expect(JSON.parse(customHomePrintIo.out.join('\n'))).toEqual(customHomeMcpJson);
+
     expect(await runCliAsync(['upgrade', '--offline'], io1.io)).toBe(EXIT_OK);
 
     const uninstallIo = createIo();
@@ -247,14 +260,14 @@ describe('REQ-024 & REQ-030: Complete 9-Subcommand Async CLI Lifecycle, --from-s
     expect(partialJson.live_probes.find((p) => p.id === 'down-node')?.reachable).toBe(false);
   });
 
-  it('REQ-024 & REQ-037 runs export-compliance (--from-snapshot & live) and serve (--check, --stdio, --http)', async () => {
+  it('REQ-024, REQ-030 & REQ-032 runs export-compliance (--from-snapshot & live) and serve (--check, --stdio, --http)', async () => {
     const dir = makeTempDir();
     const fake = new FakeNpmServer();
 
     const missingOut = createIo();
     expect(await runCliAsync(['export-compliance'], missingOut.io)).toBe(EXIT_CONFIG);
 
-    // REQ-037: --from-snapshot audits a real saved 0600 JSON snapshot offline
+    // REQ-030: --from-snapshot audits a real saved 0600 JSON snapshot offline
     const snapPath = path.join(dir, 'snapshot.json');
     fs.writeFileSync(
       snapPath,
@@ -390,7 +403,7 @@ describe('REQ-024 & REQ-030: Complete 9-Subcommand Async CLI Lifecycle, --from-s
     expect(await runCliAsync(['serve', '-h'], serveHelpIo.io)).toBe(EXIT_OK);
     expect(helpStarted).toBe(false);
 
-    // Invalid --port flag (whitespace & out-of-range, including with --check) fails closed
+    // Invalid --port / --host flags (whitespace, out-of-range, or missing value, including with --check) fail closed
     expect(await runCliAsync(['serve', '--http', '--port', '99999'], httpStartIo.io)).toBe(
       EXIT_CONFIG
     );
@@ -398,6 +411,15 @@ describe('REQ-024 & REQ-030: Complete 9-Subcommand Async CLI Lifecycle, --from-s
     expect(await runCliAsync(['serve', '--http', '--check', '--port=99999'], httpCheckOk.io)).toBe(
       EXIT_CONFIG
     );
+    expect(await runCliAsync(['serve', '--http', '--check', '--host'], httpCheckOk.io)).toBe(
+      EXIT_CONFIG
+    );
+    expect(
+      await runCliAsync(['serve', '--http', '--check', '--host', '--port', '3000'], httpCheckOk.io)
+    ).toBe(EXIT_CONFIG);
+    expect(
+      await runCliAsync(['serve', '--http', '--check', '--host', '127.0.0.1'], httpCheckOk.io)
+    ).toBe(EXIT_OK);
 
     // isInvokedDirectly & attachGracefulShutdown coverage (deterministic Promise latches)
     expect(isInvokedDirectly(import.meta.url, undefined)).toBe(false);

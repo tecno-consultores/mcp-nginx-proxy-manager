@@ -79,7 +79,7 @@ function stripMatchingBrackets(token: string): string {
 
 function normalizeIpToken(rawIp: string): string {
   const stripped = stripMatchingBrackets(rawIp.trim().toLowerCase());
-  const zoneIdx = stripped.indexOf('%');
+  const zoneIdx = stripped.includes(':') ? stripped.indexOf('%') : -1;
   return zoneIdx === -1 ? stripped : stripped.slice(0, zoneIdx);
 }
 

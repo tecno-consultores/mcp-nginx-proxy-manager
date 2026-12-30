@@ -7,16 +7,16 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: [
-      'tests/security/**/*.test.ts',
-      'tests/security/propertiesAndFuzz.test.ts',
+      'tests/security/guardrailsAndSafeMode.test.ts',
+      'tests/security/httpAuth.test.ts',
+      'tests/security/redactor.test.ts',
+      'tests/security/ssrfGuard.test.ts',
       'tests/unit/inventory.test.ts',
       'tests/unit/fileGuard.test.ts',
       'tests/unit/validators.test.ts',
       'tests/unit/npmClient.test.ts',
       'tests/unit/diagnoseAndSecOps.test.ts',
       'tests/unit/envelopeAndProfiles.test.ts',
-      'tests/protocol/httpServer.test.ts',
-      'tests/protocol/mcpServer.test.ts',
     ],
     pool: 'threads',
     poolOptions: {

@@ -250,6 +250,11 @@ export function listLocalLogFiles(logDir: string | undefined): LocalLogSourceEnt
   return entries;
 }
 
+function clampRequestedLogLines(rawLines: number | undefined): number {
+  const requested = typeof rawLines === 'number' && Number.isFinite(rawLines) ? rawLines : 100;
+  return Math.min(Math.max(1, Math.floor(requested)), MAX_LOCAL_LOG_LINES);
+}
+
 export async function readLocalProxyHostLogs(options: {
   readonly logDir: string | undefined;
   readonly hostId: number;
@@ -258,7 +263,7 @@ export async function readLocalProxyHostLogs(options: {
   readonly search?: string;
   readonly maxBytes?: number;
 }): Promise<LocalLogTailResult> {
-  const clampedLines = Math.min(Math.max(1, options.lines ?? 100), MAX_LOCAL_LOG_LINES);
+  const clampedLines = clampRequestedLogLines(options.lines);
   const dir = resolveLogDir(options.logDir);
   const filePath = buildSafeLogPath(dir, options.hostId, options.channel);
   const handle = await openNoFollowLogHandle(filePath);

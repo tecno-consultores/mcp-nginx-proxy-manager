@@ -17,9 +17,8 @@ import {
   readLocalProxyHostLogs,
 } from '../../src/logs/nginxLogReader.js';
 import {
-  EXIT_CONFIG,
   EXIT_OK,
-  EXIT_SECURITY,
+  EXIT_RUNTIME,
   NpmConfigError,
   NpmSecurityError,
   NpmValidationError,
@@ -70,7 +69,7 @@ describe('REQ-009 & REQ-038: Adaptive Logs (Native v2.17+ REST & Async Streaming
     expect(tail.lines).toEqual(['line for system']);
   });
 
-  it('REQ-009 & REQ-037 falls back to async streaming O_NOFOLLOW log_dir on NPM < 2.17 with anti-symlink/size caps', async () => {
+  it('REQ-009 & REQ-038 falls back to async streaming O_NOFOLLOW log_dir on NPM < 2.17 with anti-symlink/size caps', async () => {
     const dir = makeTempDir();
     const accessFile = path.join(dir, 'proxy-host-1_access.log');
     fs.writeFileSync(accessFile, 'GET /health 200\r\nPOST /api/login 401\r\nGET /metrics 200\n');
@@ -197,6 +196,22 @@ describe('REQ-009 & REQ-038: Adaptive Logs (Native v2.17+ REST & Async Streaming
       'COMPLETE_TAIL_2',
     ]);
 
+    // Non-finite lines (NaN / Infinity) fall back safely to default 100 lines
+    const nanLinesTail = await readLocalProxyHostLogs({
+      logDir: dir,
+      hostId: 6,
+      channel: 'access',
+      lines: Number.NaN,
+    });
+    expect(nanLinesTail.returned_lines).toBe(100);
+    const infLinesTail = await readLocalProxyHostLogs({
+      logDir: dir,
+      hostId: 6,
+      channel: 'access',
+      lines: Number.POSITIVE_INFINITY,
+    });
+    expect(infLinesTail.returned_lines).toBe(100);
+
     // Multi-byte UTF-8 spanning exact 64 KiB (65536-byte) chunk boundary in streaming search has zero U+FFFD corruption
     const padBytes = 65_534; // places 4-byte emoji '🔥' across bytes 65534..65537 (splitting 65536 boundary)
     const utf8ChunkBuf = Buffer.concat([
@@ -229,62 +244,24 @@ describe('REQ-009 & REQ-038: Adaptive Logs (Native v2.17+ REST & Async Streaming
   });
 });
 
-describe('REQ-010 & REQ-037: Async CLI Anti-Hang (QA-CLI-TTY-01) & Secret Flag Guard', () => {
-  async function invoke(
-    args: string[],
-    isTTY: boolean,
-    env: Record<string, string | undefined> = {}
-  ) {
+describe('REQ-010: Async CLI Anti-Hang (QA-CLI-TTY-01) & Runtime Error Edge Cases', () => {
+  it('REQ-010 prints help and exits 0 on bare interactive TTY (QA-CLI-TTY-01) and formats templates', async () => {
     const out: string[] = [];
     const err: string[] = [];
-    const code = await runCliAsync(args, {
+    const code = await runCliAsync([], {
       stdout: (l) => out.push(l),
       stderr: (l) => err.push(l),
-      isTTY,
-      env,
+      isTTY: true,
+      env: {},
     });
-    return { code, out: out.join('\n'), err: err.join('\n') };
-  }
-
-  it('REQ-010 prints help and exits 0 on bare interactive TTY (QA-CLI-TTY-01)', async () => {
-    const res = await invoke([], true);
-    expect(res.code).toBe(EXIT_OK);
-    expect(res.out).toContain(PACKAGE_NAME);
+    expect(code).toBe(EXIT_OK);
+    expect(out.join('\n')).toContain(PACKAGE_NAME);
+    expect(err).toEqual([]);
     expect(formatHelpText()).toContain(PACKAGE_VERSION);
     expect(formatInventoryTemplate()).toContain('password_env');
   });
 
-  it('REQ-010 & REQ-037 handles non-TTY bare call, --version, --help, init-inventory, doctor, serve --check & secret flags', async () => {
-    expect((await invoke([], false)).code).toBe(EXIT_CONFIG);
-    expect((await invoke(['--version'], false)).out).toBe(PACKAGE_VERSION);
-    expect((await invoke(['--help'], false)).code).toBe(EXIT_OK);
-    expect((await invoke(['init-inventory'], false)).out).toContain('instances:');
-    expect((await invoke(['unknown-cmd'], false)).code).toBe(EXIT_CONFIG);
-
-    const docOk = await invoke(['doctor'], false, {
-      NPM_URL: 'http://127.0.0.1:81',
-      NPM_EMAIL: 'agent@example.com',
-      NPM_PASSWORD: 'pw',
-    });
-    expect(docOk.code).toBe(EXIT_OK);
-    expect(JSON.parse(docOk.out).status).toBe('ok');
-
-    const checkOk = await invoke(['serve', '--check'], false, {
-      NPM_URL: 'http://127.0.0.1:81',
-      NPM_EMAIL: 'agent@example.com',
-      NPM_PASSWORD: 'pw',
-    });
-    expect(checkOk.code).toBe(EXIT_OK);
-
-    // Cleartext secret CLI flags fail closed with exit code 6
-    for (const flag of ['--password=abc', '--secret', '--token=xyz', '--totp-secret=123']) {
-      const blocked = await invoke(['doctor', flag], false);
-      expect(blocked.code).toBe(EXIT_SECURITY);
-      expect(blocked.err).toContain('CLI_SECRET_FLAG_FORBIDDEN');
-    }
-
-    // Config error maps to exit code 2; unexpected error maps to exit code 1
-    expect((await invoke(['doctor'], false, {})).code).toBe(EXIT_CONFIG);
+  it('REQ-010 maps synchronous Error and non-Error stdout throws to exit code 1', async () => {
     const runtimeErr = await runCliAsync(['--version'], {
       stdout: () => {
         throw new Error('boom');
@@ -293,7 +270,7 @@ describe('REQ-010 & REQ-037: Async CLI Anti-Hang (QA-CLI-TTY-01) & Secret Flag G
       isTTY: false,
       env: {},
     });
-    expect(runtimeErr).toBe(1);
+    expect(runtimeErr).toBe(EXIT_RUNTIME);
     const nonErr = await runCliAsync(['--version'], {
       stdout: () => {
         // eslint-disable-next-line @typescript-eslint/only-throw-error
@@ -303,6 +280,6 @@ describe('REQ-010 & REQ-037: Async CLI Anti-Hang (QA-CLI-TTY-01) & Secret Flag G
       isTTY: false,
       env: {},
     });
-    expect(nonErr).toBe(1);
+    expect(nonErr).toBe(EXIT_RUNTIME);
   });
 });

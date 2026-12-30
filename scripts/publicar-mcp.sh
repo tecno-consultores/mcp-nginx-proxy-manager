@@ -222,17 +222,16 @@ publish_mcp_registry() {
       --security-opt=no-new-privileges:true --cap-drop=ALL \
       -u "${QA_UID}:${QA_GID}" \
       -e HOME=/tmp -e MCP_PUB_URL="${MCP_PUB_URL}" -e MCP_PUB_SHA="${MCP_PUB_SHA}" \
-      -e MCP_MODE="${mode}" -e MCP_GITHUB_TOKEN \
+      -e MCP_GITHUB_TOKEN \
       -v "${REPO_ROOT}:/app:ro" -w /app "${NODE_IMAGE}" \
-      sh -c 'set -eu; set +x; umask 077; curl --proto '\''=https'\'' --tlsv1.2 --max-time 60 -fsSL "$MCP_PUB_URL" -o /tmp/m.tgz; printf "%s  /tmp/m.tgz\n" "$MCP_PUB_SHA" | sha256sum -c - >/dev/null; tar -xzf /tmp/m.tgz -C /tmp mcp-publisher; /tmp/mcp-publisher validate /app/server.json; /tmp/mcp-publisher login github --token "$MCP_GITHUB_TOKEN" && /tmp/mcp-publisher publish /app/server.json'
+      sh -c 'set -eu; set +x; umask 077; curl --proto '\''=https'\'' --proto-redir '\''=https'\'' --tlsv1.2 --max-time 60 -fsSL "$MCP_PUB_URL" -o /tmp/m.tgz; printf "%s  /tmp/m.tgz\n" "$MCP_PUB_SHA" | sha256sum -c - >/dev/null; tar -xzf /tmp/m.tgz -C /tmp mcp-publisher; /tmp/mcp-publisher validate /app/server.json; /tmp/mcp-publisher login github --token "$MCP_GITHUB_TOKEN" && /tmp/mcp-publisher publish /app/server.json'
   else
     docker run --rm --restart=no \
       --security-opt=no-new-privileges:true --cap-drop=ALL \
       -u "${QA_UID}:${QA_GID}" \
       -e HOME=/tmp -e MCP_PUB_URL="${MCP_PUB_URL}" -e MCP_PUB_SHA="${MCP_PUB_SHA}" \
-      -e MCP_MODE="${mode}" \
       -v "${REPO_ROOT}:/app:ro" -w /app "${NODE_IMAGE}" \
-      sh -c 'set -eu; set +x; umask 077; curl --proto '\''=https'\'' --tlsv1.2 --max-time 60 -fsSL "$MCP_PUB_URL" -o /tmp/m.tgz; printf "%s  /tmp/m.tgz\n" "$MCP_PUB_SHA" | sha256sum -c - >/dev/null; tar -xzf /tmp/m.tgz -C /tmp mcp-publisher; /tmp/mcp-publisher validate /app/server.json'
+      sh -c 'set -eu; set +x; umask 077; curl --proto '\''=https'\'' --proto-redir '\''=https'\'' --tlsv1.2 --max-time 60 -fsSL "$MCP_PUB_URL" -o /tmp/m.tgz; printf "%s  /tmp/m.tgz\n" "$MCP_PUB_SHA" | sha256sum -c - >/dev/null; tar -xzf /tmp/m.tgz -C /tmp mcp-publisher; /tmp/mcp-publisher validate /app/server.json'
   fi
 }
 

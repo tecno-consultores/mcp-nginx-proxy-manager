@@ -9,7 +9,7 @@ import {
   redactOutbound,
 } from '../../src/security/redactor.js';
 
-describe('REQ-004 & REQ-030: Recursive Fail-Closed Exact-Key Redactor', () => {
+describe('REQ-004 & REQ-037: Recursive Fail-Closed Exact-Key Redactor', () => {
   it('REQ-004 scrubs all nested sensitive keys and Basic/Bearer/PEM strings without mutating source objects', () => {
     const source = {
       id: 1,
