@@ -110,7 +110,7 @@ NPM_PASSWORD="${ADMIN_PASS}" docker run --rm --restart=no \
       const created = m.createNpmMcpServer({ runtime });
       const [ct, st] = InMemoryTransport.createLinkedPair();
       await created.server.connect(st);
-      const client = new Client({ name: "live-docker-it", version: "1.2.0" });
+      const client = new Client({ name: "live-docker-it", version: "1.2.1" });
       await client.connect(ct);
 
       try {
@@ -235,7 +235,7 @@ NPM_PASSWORD="${ADMIN_PASS}" docker run --rm --restart=no \
               params: {
                 protocolVersion: "2025-03-26",
                 capabilities: {},
-                clientInfo: { name: "live-http-it", version: "1.2.0" },
+                clientInfo: { name: "live-http-it", version: "1.2.1" },
               },
             }),
           });

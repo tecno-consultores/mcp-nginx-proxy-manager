@@ -7,6 +7,8 @@ All notable changes to `@sinfallas/mcp-nginx-proxy-manager` are documented in th
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-31
+
 ### Security
 - **SSRF/CIDR, Guardrails, HTTP & Safe Mode Hardening (Convergence R1/R2):** Hardened IPv4/IPv6 CIDR canonicalization and SSRF boundary checks (`ipCidr.ts`, `ssrfGuard.ts`), tightened `S1` protected-domain matching and strict input validators (`guardrails.ts`, `validators.ts`, `mutationTools.ts`), enforced dual-bucket sliding-window rate limiting, RBAC scope checks, and non-blocking `O_NOFOLLOW` `0600` NDJSON audit logging (`httpSecurity.ts`, `httpServer.ts`, `rbac.ts`, `bootstrap.ts`), and strengthened NPM client, log reader, CVE matcher, docs grounding, config diff, file guard, and `_npx` cache pruning (`npmClient.ts`, `nginxLogReader.ts`, `cveMatcher.ts`, `docsGrounding.ts`, `configDiff.ts`, `fileGuard.ts`, `upgrade.ts`).
 - **Immutable Non-Root Container & Compose Parity:** Dropped `--chown=10001:10001` from immutable app files in `Dockerfile` (keeping `0:0` ownership) and created `/app/output` `0700` owned by `10001:10001` directly in the runtime stage; made single-instance `NPM_URL`/`NPM_EMAIL`/`NPM_PASSWORD` optional (`:-`) in `docker-compose.yml` to support `NPM_INVENTORY_FILE` fleet mode while unifying `HEALTHCHECK` on `process.env.MCP_HTTP_PORT || '3000'`.
