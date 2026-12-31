@@ -7,6 +7,13 @@ Todos los cambios relevantes de `@sinfallas/mcp-nginx-proxy-manager` se document
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-31
+
+### Agregado
+- **Rotación Remota OIDC JWKS con DNS Fijado y Guardia SSRF (`SPEC-V130`, `REQ-042`, `REQ-043`):** Añadido `src/security/oidcJwks.ts` (`OidcJwksVerifier`, `assertAllowedJwksUrl`) con soporte opcional de rotación dinámica de claves `ES256`/`RS256` en Stateless Streamable HTTP (`MCP_JWT_JWKS_URL`, `MCP_JWT_JWKS_ALLOWED_HOSTS`, `MCP_JWT_JWKS_TTL_SECONDS`) mediante allowlist HTTPS explícita, DNS público fijado en `undici`, coalescing single-flight, enfriamiento de `30s` por `kid`, validación `use: "sig"` y clave fuerte (`P-256` / `RSA >= 2048`), fallback *stale-if-error* ante errores transitorios y corte fail-closed en modo air-gap `NPM_OFFLINE=true` (`authMethod: "jwt_jwks"`).
+- **Orquestador Batch Concurrente Multi-Instancia (`SPEC-V130`, `REQ-044`, `REQ-045`):** Añadido `src/services/fleetBatch.ts` (`runFleetBatchAudit`) y registrada la **40.ª tool MCP curada** `npm_batch_fleet_audit` (perfil `sre-ro` por defecto -> `25` tools de solo lectura, `40` totales en `full`) con concurrencia acotada (`1..10`), presupuestos de latencia por instancia (`500..60000 ms`, defecto `5000 ms`), aislamiento de fallos por nodo (`ok | timeout | error`), reporte de estado del *circuit breaker*, resumen de latencia `p95`/`max` y enforcement del scope `npm:audit` para `mode: "audit" | "both"`.
+- **Expansión de Gobernanza, CALM y Stryker (`REQ-046`):** Actualizada la arquitectura CALM a `QA-11X v3.30` (incorporando la frontera `oidc-jwks-provider`), ampliado Stryker a `24` módulos críticos (añadiendo `src/security/oidcJwks.ts` y `src/services/fleetBatch.ts`) y sumadas suites dedicadas (`tests/security/oidcJwks.test.ts`, `tests/unit/fleetBatch.test.ts`).
+
 ## [1.2.1] - 2026-12-31
 
 ### Seguridad

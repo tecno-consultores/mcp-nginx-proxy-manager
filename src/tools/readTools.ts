@@ -27,6 +27,7 @@ import {
   type DocsIndexCache,
 } from '../services/docsGrounding.js';
 import { exportComplianceSarif0600 } from '../services/sarifExport.js';
+import { runFleetBatchAudit, type FleetBatchMode } from '../services/fleetBatch.js';
 import { runNpmSecurityAudit } from '../services/securityAudit.js';
 import { filterClientCollection } from './collectionFilter.js';
 
@@ -607,7 +608,51 @@ function buildDiagnosticsAndSecOpsTools(): ToolSpec[] {
         };
       },
     },
+    {
+      name: 'npm_batch_fleet_audit',
+      title: 'Multi-Instance Concurrent Health & Audit Batch',
+      description:
+        'Execute bounded-concurrency health checks and/or 21-control security posture audits across multiple NPM instances with per-instance latency budgets and fail-soft fault isolation.',
+      group: 'sre-ro',
+      annotations: RO_LOCAL,
+      inputSchema: {
+        mode: z.enum(['health', 'audit', 'both']).optional(),
+        instances: z.array(z.string().min(1)).min(1).max(64).optional(),
+        concurrency: z.number().int().min(1).max(10).optional(),
+        per_instance_timeout_ms: z.number().int().min(500).max(60_000).optional(),
+      },
+      execute: async (ctx, args) => {
+        const mode = (args.mode as FleetBatchMode | undefined) ?? 'health';
+        if (mode !== 'health') {
+          assertAuditScopeAllowed(ctx.principalHasAudit);
+        }
+        const report = await runFleetBatchAudit(
+          ctx.listClients(),
+          buildFleetBatchOptions(args, mode, ctx.nowMs)
+        );
+        return {
+          summary: `Batch ${report.mode} completed across ${report.total} instance(s): ${report.succeeded} OK, ${report.timedOut} timeout, ${report.failed} error (p95=${report.p95LatencyMs}ms).`,
+          data: report as unknown as Record<string, unknown>,
+        };
+      },
+    },
   ];
+}
+
+function buildFleetBatchOptions(
+  args: Record<string, unknown>,
+  mode: FleetBatchMode,
+  nowMs: () => number
+): Parameters<typeof runFleetBatchAudit>[1] {
+  return {
+    mode,
+    nowMs,
+    ...(Array.isArray(args.instances) ? { instances: args.instances as string[] } : {}),
+    ...(typeof args.concurrency === 'number' ? { concurrency: args.concurrency } : {}),
+    ...(typeof args.per_instance_timeout_ms === 'number'
+      ? { perInstanceTimeoutMs: args.per_instance_timeout_ms }
+      : {}),
+  };
 }
 
 function buildDocsGroundingTools(): ToolSpec[] {

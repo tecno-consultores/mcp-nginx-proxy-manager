@@ -117,7 +117,7 @@ describe('REQ-014, REQ-019 & REQ-033..REQ-036: MCP SDK InMemoryTransport Protoco
     try {
       const tools = await client.listTools();
       expect(tools.tools.length).toBe(created.registeredToolNames.length);
-      expect(tools.tools.length).toBe(24);
+      expect(tools.tools.length).toBe(25);
       expect(tools.tools.every((t) => !t.name.startsWith('npm_plan_'))).toBe(true);
 
       // Verify MCP tool annotations (RO_LOCAL vs RO_OPEN_WORLD)
@@ -513,7 +513,7 @@ describe('REQ-014, REQ-019 & REQ-033..REQ-036: MCP SDK InMemoryTransport Protoco
     });
     try {
       const tools = await client.listTools();
-      expect(tools.tools.length).toBe(39);
+      expect(tools.tools.length).toBe(40);
       const createProxyMeta = tools.tools.find((t) => t.name === 'npm_create_proxy_host');
       expect(createProxyMeta?.annotations).toEqual({
         readOnlyHint: false,

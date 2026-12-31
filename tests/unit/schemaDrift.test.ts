@@ -14,7 +14,7 @@ import { PACKAGE_NAME, PACKAGE_VERSION } from '../../src/version.js';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 describe('REQ-025, REQ-026, REQ-039 & REQ-041: Manifest Parity, Docker/Pack Contracts, Governance & OpenAPI Guard', () => {
-  it('REQ-026 & REQ-041 maintains exact version, CALM v3.27, Stryker >=22 modules, and QA-11X governance parity', () => {
+  it('REQ-026, REQ-041 & REQ-046 maintains exact version, CALM v3.30, Stryker >=24 modules, and QA-11X governance parity', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
       name: string;
       version: string;
@@ -45,9 +45,10 @@ describe('REQ-025, REQ-026, REQ-039 & REQ-041: Manifest Parity, Docker/Pack Cont
     expect(srv.packages[0]?.identifier).toBe(pkg.name);
     expect(srv.packages[0]?.version).toBe(pkg.version);
     expect(calm.metadata[0]?.['qa-11x']?.version).toBe(pkg.version);
-    expect(calm.metadata[0]?.['qa-11x']?.standard).toBe('QA-11X v3.27');
+    expect(calm.metadata[0]?.['qa-11x']?.standard).toBe('QA-11X v3.30');
     expect(calm.nodes.some((n) => n['unique-id'] === 'npm-registry')).toBe(true);
-    expect(stryker.mutate.length).toBeGreaterThanOrEqual(22);
+    expect(calm.nodes.some((n) => n['unique-id'] === 'oidc-jwks-provider')).toBe(true);
+    expect(stryker.mutate.length).toBeGreaterThanOrEqual(24);
     expect(stryker.thresholds.break).toBeGreaterThanOrEqual(80);
 
     for (const rel of [
@@ -81,7 +82,7 @@ describe('REQ-025, REQ-026, REQ-039 & REQ-041: Manifest Parity, Docker/Pack Cont
       NPM_TOOLSET_PROFILE: 'full',
     });
     const created = createNpmMcpServer({ runtime });
-    expect(created.registeredToolNames).toHaveLength(39);
+    expect(created.registeredToolNames).toHaveLength(40);
     expect(created.registeredToolNames.some((n) => n.includes('token'))).toBe(false);
   });
 

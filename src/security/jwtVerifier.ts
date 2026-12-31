@@ -228,6 +228,43 @@ function resolveKeyObject(config: JwtVerifierConfig): crypto.KeyObject {
   return createJwtPublicKeyObject(config.publicKeyPem ?? '', config.expectedAlg);
 }
 
+export interface ParsedJwtHeaderLookup {
+  readonly valid: boolean;
+  readonly kid?: string;
+}
+
+function extractOptionalKid(header: Record<string, unknown>): string | undefined {
+  return typeof header.kid === 'string' && header.kid.length > 0 ? header.kid : undefined;
+}
+
+export function parseJwtHeaderForLookup(
+  token: string,
+  expectedAlg: JwtSupportedAlg
+): ParsedJwtHeaderLookup {
+  const parsed = parseJwtSections(token);
+  if (parsed === null || !isAcceptableHeader(parsed.header, expectedAlg)) {
+    return { valid: false };
+  }
+  const kid = extractOptionalKid(parsed.header);
+  return kid !== undefined ? { valid: true, kid } : { valid: true };
+}
+
+export function verifyJwtWithKey(
+  token: string,
+  key: crypto.KeyObject,
+  config: JwtClaimValidationConfig
+): VerifiedJwtClaims | null {
+  const parsed = parseJwtSections(token);
+  if (parsed === null || !isAcceptableHeader(parsed.header, config.expectedAlg)) {
+    return null;
+  }
+  const strongKey = assertStrongJwtPublicKey(key, config.expectedAlg);
+  if (!verifySignature(parsed.signingInput, parsed.sigSeg, strongKey, config.expectedAlg)) {
+    return null;
+  }
+  return validateClaims(parsed.payload, config);
+}
+
 export function verifyPemJwt(token: string, config: JwtVerifierConfig): VerifiedJwtClaims | null {
   const parsed = parseJwtSections(token);
   if (parsed === null || !isAcceptableHeader(parsed.header, config.expectedAlg)) {

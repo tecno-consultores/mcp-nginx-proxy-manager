@@ -165,7 +165,7 @@ child.stdout.on("data", (chunk) => {
       msg.id === 2 &&
       msg.result &&
       Array.isArray(msg.result.tools) &&
-      msg.result.tools.length === 24
+      msg.result.tools.length === 25
     ) {
       toolsOk = true;
       child.stdin.end();
@@ -179,7 +179,7 @@ child.on("exit", (code, signal) => {
     console.error("STDIO smoke failed:", { initOk, toolsOk, code, signal, stderr });
     process.exit(1);
   }
-  console.log("PROD_STDIO_SMOKE_OK (initialize + tools/list=24, clean SIGTERM exit=0)");
+  console.log("PROD_STDIO_SMOKE_OK (initialize + tools/list=25, clean SIGTERM exit=0)");
 });
 child.stdin.write(
   JSON.stringify({

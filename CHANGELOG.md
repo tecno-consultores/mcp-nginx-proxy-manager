@@ -7,6 +7,13 @@ All notable changes to `@sinfallas/mcp-nginx-proxy-manager` are documented in th
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-31
+
+### Added
+- **SSRF-Pinned Remote OIDC JWKS Rotation (`SPEC-V130`, `REQ-042`, `REQ-043`):** Added `src/security/oidcJwks.ts` (`OidcJwksVerifier`, `assertAllowedJwksUrl`) supporting optional dynamic `ES256`/`RS256` JWKS key rotation on Stateless Streamable HTTP (`MCP_JWT_JWKS_URL`, `MCP_JWT_JWKS_ALLOWED_HOSTS`, `MCP_JWT_JWKS_TTL_SECONDS`) with explicit HTTPS host allowlist, pinned non-private DNS via `undici`, single-flight refresh coalescing, `30s` per-`kid` refresh cooldown, `use: "sig"` + strong key validation (`P-256` / `RSA >= 2048`), stale-if-error fallback on transient upstream errors, and fail-closed `NPM_OFFLINE=true` air-gap cutoff (`authMethod: "jwt_jwks"`).
+- **Concurrent Multi-Instance Fleet Batch Orchestrator (`SPEC-V130`, `REQ-044`, `REQ-045`):** Added `src/services/fleetBatch.ts` (`runFleetBatchAudit`) and registered the **40th curated MCP tool** `npm_batch_fleet_audit` (`sre-ro` default profile -> `25` read-only tools, `40` total across `full`) with bounded concurrency (`1..10`), per-instance latency budgets (`500..60000 ms`, default `5000 ms`), per-node fault isolation (`ok | timeout | error`), circuit-breaker state reporting, `p95`/`max` latency summary, and `npm:audit` scope enforcement for `mode: "audit" | "both"`.
+- **Governance, CALM & Stryker Expansion (`REQ-046`):** Upgraded CALM architecture to `QA-11X v3.30` (adding `oidc-jwks-provider` boundary), expanded Stryker mutation testing to `24` critical modules (adding `src/security/oidcJwks.ts` and `src/services/fleetBatch.ts`), and added dedicated unit/security/protocol coverage (`tests/security/oidcJwks.test.ts`, `tests/unit/fleetBatch.test.ts`).
+
 ## [1.2.1] - 2026-12-31
 
 ### Security

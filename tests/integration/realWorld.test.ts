@@ -14,15 +14,17 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { fetch as undiciFetch } from 'undici';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { afterEach, describe, expect, it } from 'vitest';
 import { InstanceCircuitBreaker } from '../../src/client/circuitBreaker.js';
 import { NpmClient } from '../../src/client/npmClient.js';
 import { DEFAULT_PROXY_DEFAULTS, type NpmInstanceConfig } from '../../src/config/inventory.js';
 import { startMcpRuntime } from '../../src/runtime/bootstrap.js';
 import { NpmSecurityError, NpmTransportError } from '../../src/security/errors.js';
+import { OidcJwksVerifier } from '../../src/security/oidcJwks.js';
 import { createPinnedDnsAgent } from '../../src/security/ssrfGuard.js';
 import { defaultTlsProbe, verifyTlsDeployment } from '../../src/services/diagnose.js';
+import { runFleetBatchAudit } from '../../src/services/fleetBatch.js';
 import { evaluateAuditSnapshot } from '../../src/services/securityAudit.js';
 import { PACKAGE_VERSION } from '../../src/version.js';
 import { FakeNpmServer } from '../fakeNpmServer.js';
@@ -352,7 +354,7 @@ describe('REQ-025, REQ-030..REQ-032, REQ-037..REQ-038 & REQ-040: Real-World Offl
     try {
       await client.connect(transport);
       const listed = await client.listTools();
-      expect(listed.tools).toHaveLength(24);
+      expect(listed.tools).toHaveLength(25);
       const health = await client.callTool({ name: 'npm_get_instance_health', arguments: {} });
       expect((health.structuredContent as { ok: boolean }).ok).toBe(true);
     } finally {
@@ -810,6 +812,108 @@ describe('REQ-025, REQ-030..REQ-032, REQ-037..REQ-038 & REQ-040: Real-World Offl
         expect(parsed.findingCount).toBeGreaterThan(0);
         expect(sarifDoc.runs[0]!.results.some((r) => r.ruleId === 'NPM-SEC-021')).toBe(true);
       }
+    }
+  });
+
+  it('REQ-042, REQ-044 & REQ-046 verifies loopback HTTPS JWKS rotation and concurrent multi-instance batch timeout budgets', async () => {
+    const dir = makeTempDir('mcp-npm-v130-');
+    const tlsBundle = generateTestTlsBundle(dir);
+    const k1 = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const k2 = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const toJwk = (pub: crypto.KeyObject, kid: string): Record<string, unknown> => ({
+      ...(pub.export({ format: 'jwk' }) as Record<string, unknown>),
+      kid,
+      use: 'sig',
+      alg: 'ES256',
+    });
+    const signToken = (priv: crypto.KeyObject, kid: string, sub: string): string => {
+      const hdr = Buffer.from(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid })).toString(
+        'base64url'
+      );
+      const pl = Buffer.from(
+        JSON.stringify({
+          iss: 'https://127.0.0.1',
+          aud: 'mcp-npm',
+          sub,
+          mcp_role: 'secops',
+          scope: 'npm:read npm:audit',
+          exp: Math.floor(Date.now() / 1000) + 300,
+        })
+      ).toString('base64url');
+      const sig = crypto
+        .sign('sha256', Buffer.from(`${hdr}.${pl}`), { key: priv, dsaEncoding: 'ieee-p1363' })
+        .toString('base64url');
+      return `${hdr}.${pl}.${sig}`;
+    };
+
+    let activeKeys = [toJwk(k1.publicKey, 'rw-k1')];
+    const jwksSrv = https.createServer(
+      { key: tlsBundle.leafKeyPem, cert: tlsBundle.leafCertPem },
+      (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ keys: activeKeys }));
+      }
+    );
+    await new Promise<void>((resolve) => jwksSrv.listen(0, '127.0.0.1', resolve));
+    const jwksPort = (jwksSrv.address() as net.AddressInfo).port;
+    const caDispatcher = new Agent({ connect: { ca: fs.readFileSync(tlsBundle.caPath) } });
+
+    const fastSrv = await startHttpFakeNpmServer(new FakeNpmServer());
+    const slowSrv = http.createServer((_req, res) => {
+      const t = setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'OK' }));
+      }, 1_500);
+      t.unref();
+    });
+    await new Promise<void>((resolve) => slowSrv.listen(0, '127.0.0.1', resolve));
+    const slowPort = (slowSrv.address() as net.AddressInfo).port;
+
+    const fastClient = new NpmClient(
+      makeRealInstance({ id: 'fast-node', url: `http://127.0.0.1:${fastSrv.port}` })
+    );
+    const slowClient = new NpmClient(
+      makeRealInstance({ id: 'slow-node', url: `http://127.0.0.1:${slowPort}` })
+    );
+
+    try {
+      const verifier = new OidcJwksVerifier({
+        jwksUrl: `https://127.0.0.1:${jwksPort}/.well-known/jwks.json`,
+        allowedHosts: ['127.0.0.1'],
+        expectedAlg: 'ES256',
+        issuer: 'https://127.0.0.1',
+        audience: 'mcp-npm',
+        allowNonStandardPort: true,
+        allowLoopbackForTest: true,
+        fetchFn: (url, init) => undiciFetch(url, { ...init, dispatcher: caDispatcher }),
+      });
+
+      const first = await verifier.verifyToken(signToken(k1.privateKey, 'rw-k1', 'alice'));
+      expect(first?.principalId).toBe('alice');
+
+      activeKeys = [toJwk(k2.publicKey, 'rw-k2')];
+      const rotated = await verifier.verifyToken(signToken(k2.privateKey, 'rw-k2', 'bob'));
+      expect(rotated?.principalId).toBe('bob');
+
+      const batch = await runFleetBatchAudit([fastClient, slowClient], {
+        mode: 'health',
+        concurrency: 2,
+        perInstanceTimeoutMs: 500,
+      });
+      expect(batch.total).toBe(2);
+      expect(batch.succeeded).toBe(1);
+      expect(batch.timedOut).toBe(1);
+      expect(batch.results.find((r) => r.instanceId === 'fast-node')?.status).toBe('OK');
+      expect(batch.results.find((r) => r.instanceId === 'slow-node')?.status).toBe('TIMEOUT');
+    } finally {
+      await Promise.all([
+        fastClient.close(),
+        slowClient.close(),
+        caDispatcher.close(),
+        fastSrv.close(),
+        new Promise<void>((resolve) => jwksSrv.close(() => resolve())),
+        new Promise<void>((resolve) => slowSrv.close(() => resolve())),
+      ]);
     }
   });
 });

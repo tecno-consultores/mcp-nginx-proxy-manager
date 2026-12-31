@@ -14,7 +14,9 @@ import {
   type JwtSupportedAlg,
   type VerifiedJwtClaims,
 } from './jwtVerifier.js';
+import { OidcJwksVerifier, type JwksFetchFn } from './oidcJwks.js';
 import { redactErrorMessage } from './redactor.js';
+import type { DnsLookupAllFn } from './ssrfGuard.js';
 import { hasControlCharacters } from './validators.js';
 
 export const NPM_TOOLSET_PROFILES = ['sre-ro', 'proxy-ops', 'tls-ops', 'full'] as const;
@@ -24,7 +26,7 @@ export type OperatorRole = (typeof OPERATOR_ROLES)[number];
 export const NPM_MCP_SCOPES = ['npm:read', 'npm:audit', 'npm:mutate'] as const;
 export type NpmMcpScope = (typeof NPM_MCP_SCOPES)[number];
 
-export type HttpAuthMethod = 'bearer_token' | 'scoped_token_env' | 'jwt_pem';
+export type HttpAuthMethod = 'bearer_token' | 'scoped_token_env' | 'jwt_pem' | 'jwt_jwks';
 
 export interface ScopedPrincipal {
   readonly principalId: string;
@@ -68,6 +70,15 @@ export interface HttpAuthConfig {
   readonly jwtPubkeyFile?: string;
   readonly preloadedJwtPublicKeyPem?: string;
   readonly preloadedJwtPublicKeyObj?: crypto.KeyObject;
+  readonly jwtJwksUrl?: string;
+  readonly jwtJwksAllowedHosts?: readonly string[];
+  readonly jwtJwksTtlSeconds?: number;
+  readonly preloadedJwksVerifier?: OidcJwksVerifier;
+  readonly offlineMode?: boolean;
+  readonly allowJwksNonStandardPort?: boolean;
+  readonly allowJwksLoopbackForTest?: boolean;
+  readonly jwksFetchFn?: JwksFetchFn;
+  readonly jwksDnsLookupFn?: DnsLookupAllFn;
   readonly jwtAlg?: JwtSupportedAlg;
   readonly jwtIssuer?: string;
   readonly jwtAudience?: string;
@@ -110,20 +121,34 @@ function extractBearerValue(authHeader: string | undefined): string | null {
 }
 
 function hasAnyJwtField(config: HttpAuthConfig): boolean {
-  return Boolean(
-    config.preloadedJwtPublicKeyObj ||
-    config.preloadedJwtPublicKeyPem ||
-    config.jwtPubkeyFile ||
-    config.jwtIssuer ||
-    config.jwtAudience
-  );
+  return [
+    config.preloadedJwtPublicKeyObj,
+    config.preloadedJwtPublicKeyPem,
+    config.jwtPubkeyFile,
+    config.preloadedJwksVerifier,
+    config.jwtJwksUrl,
+    config.jwtIssuer,
+    config.jwtAudience,
+  ].some(Boolean);
 }
 
-function hasJwtConfig(config: HttpAuthConfig): boolean {
+function hasPemJwtConfig(config: HttpAuthConfig): boolean {
   const hasKey = Boolean(
     config.preloadedJwtPublicKeyObj || config.preloadedJwtPublicKeyPem || config.jwtPubkeyFile
   );
   return Boolean(hasKey && config.jwtIssuer && config.jwtAudience);
+}
+
+function hasJwksConfig(config: HttpAuthConfig): boolean {
+  if (config.preloadedJwksVerifier) {
+    return true;
+  }
+  const hasRequired = [config.jwtJwksUrl, config.jwtIssuer, config.jwtAudience].every(Boolean);
+  return hasRequired && Boolean(config.jwtJwksAllowedHosts?.length);
+}
+
+function hasJwtConfig(config: HttpAuthConfig): boolean {
+  return hasPemJwtConfig(config) || hasJwksConfig(config);
 }
 
 function hasScopedConfig(config: HttpAuthConfig): boolean {
@@ -156,7 +181,7 @@ export function parseScopedTokensYaml(raw: string): readonly ScopedTokenEntry[] 
 function assertNoPartialJwtConfig(config: HttpAuthConfig): void {
   if (hasAnyJwtField(config) && !hasJwtConfig(config)) {
     throw new NpmConfigError(
-      'Incomplete JWT auth config: MCP_JWT_PUBLIC_KEY_FILE, MCP_JWT_ISSUER, and MCP_JWT_AUDIENCE must all be set.'
+      'Incomplete JWT auth config: provide MCP_JWT_ISSUER and MCP_JWT_AUDIENCE with either MCP_JWT_PUBLIC_KEY_FILE or (MCP_JWT_JWKS_URL + MCP_JWT_JWKS_ALLOWED_HOSTS).'
     );
   }
 }
@@ -191,7 +216,7 @@ function preloadScopedEntries(config: HttpAuthConfig): readonly ScopedTokenEntry
 }
 
 function preloadJwtKey(config: HttpAuthConfig): crypto.KeyObject | undefined {
-  if (!hasJwtConfig(config)) {
+  if (!hasPemJwtConfig(config)) {
     return undefined;
   }
   const alg = config.jwtAlg ?? 'ES256';
@@ -202,14 +227,60 @@ function preloadJwtKey(config: HttpAuthConfig): crypto.KeyObject | undefined {
   return createJwtPublicKeyObject(pem, alg);
 }
 
+function assignJwksOptionalFields(
+  target: Record<string, unknown>,
+  entries: ReadonlyArray<readonly [string, unknown]>
+): void {
+  for (const [key, val] of entries) {
+    if (val !== undefined) {
+      target[key] = val;
+    }
+  }
+}
+
+function buildJwksOptionalEntries(
+  config: HttpAuthConfig
+): ReadonlyArray<readonly [string, unknown]> {
+  const nowSeconds = config.nowSeconds;
+  return [
+    ['expectedAlg', config.jwtAlg],
+    ['cacheTtlSeconds', config.jwtJwksTtlSeconds],
+    ['offlineMode', config.offlineMode],
+    ['allowNonStandardPort', config.allowJwksNonStandardPort === true ? true : undefined],
+    ['allowLoopbackForTest', config.allowJwksLoopbackForTest === true ? true : undefined],
+    ['fetchFn', config.jwksFetchFn],
+    ['dnsLookupFn', config.jwksDnsLookupFn],
+    ['nowMs', nowSeconds ? () => nowSeconds() * 1000 : undefined],
+  ];
+}
+
+function preloadJwksVerifier(config: HttpAuthConfig): OidcJwksVerifier | undefined {
+  if (!hasJwksConfig(config)) {
+    return undefined;
+  }
+  if (config.preloadedJwksVerifier) {
+    return config.preloadedJwksVerifier;
+  }
+  const opts: Record<string, unknown> = {
+    jwksUrl: config.jwtJwksUrl!,
+    allowedHosts: config.jwtJwksAllowedHosts!,
+    issuer: config.jwtIssuer!,
+    audience: config.jwtAudience!,
+  };
+  assignJwksOptionalFields(opts, buildJwksOptionalEntries(config));
+  return new OidcJwksVerifier(opts as unknown as ConstructorParameters<typeof OidcJwksVerifier>[0]);
+}
+
 export function prepareHttpAuthConfig(config: HttpAuthConfig | undefined): HttpAuthConfig {
   const valid = assertHttpAuthConfigured(config);
   const preloadedScopedTokens = preloadScopedEntries(valid);
   const preloadedJwtPublicKeyObj = preloadJwtKey(valid);
+  const preloadedJwksVerifier = preloadJwksVerifier(valid);
   return {
     ...valid,
     ...(preloadedScopedTokens ? { preloadedScopedTokens } : {}),
     ...(preloadedJwtPublicKeyObj ? { preloadedJwtPublicKeyObj } : {}),
+    ...(preloadedJwksVerifier ? { preloadedJwksVerifier } : {}),
   };
 }
 
@@ -223,9 +294,19 @@ function filterValidScopes(rawScopes: readonly string[]): Set<NpmMcpScope> {
   return valid;
 }
 
+function resolveJwtProfile(
+  toolsetProfile: string | undefined,
+  defaultProfile: ToolsetProfile
+): ToolsetProfile {
+  return toolsetProfile !== undefined && PROFILE_SET.has(toolsetProfile)
+    ? (toolsetProfile as ToolsetProfile)
+    : defaultProfile;
+}
+
 function buildPrincipalFromJwt(
   claims: VerifiedJwtClaims,
-  defaultProfile: ToolsetProfile
+  defaultProfile: ToolsetProfile,
+  authMethod: 'jwt_pem' | 'jwt_jwks' = 'jwt_pem'
 ): ScopedPrincipal | null {
   if (!ROLE_SET.has(claims.role)) {
     return null;
@@ -234,13 +315,10 @@ function buildPrincipalFromJwt(
   if (scopes.size === 0) {
     return null;
   }
-  const profile =
-    claims.toolsetProfile !== undefined && PROFILE_SET.has(claims.toolsetProfile)
-      ? (claims.toolsetProfile as ToolsetProfile)
-      : defaultProfile;
+  const profile = resolveJwtProfile(claims.toolsetProfile, defaultProfile);
   return {
     principalId: claims.principalId,
-    authMethod: 'jwt_pem',
+    authMethod,
     role: claims.role as OperatorRole,
     scopes,
     toolsetProfile: profile,
@@ -260,7 +338,7 @@ function tryAuthenticateJwt(
   config: HttpAuthConfig,
   defaultProfile: ToolsetProfile
 ): ScopedPrincipal | null {
-  if (!hasJwtConfig(config)) {
+  if (!hasPemJwtConfig(config)) {
     return null;
   }
   const claims = verifyPemJwt(token, {
@@ -270,7 +348,24 @@ function tryAuthenticateJwt(
     audience: config.jwtAudience!,
     ...(config.nowSeconds ? { nowSeconds: config.nowSeconds } : {}),
   });
-  return claims === null ? null : buildPrincipalFromJwt(claims, defaultProfile);
+  return claims === null ? null : buildPrincipalFromJwt(claims, defaultProfile, 'jwt_pem');
+}
+
+async function tryAuthenticateJwks(
+  token: string,
+  config: HttpAuthConfig,
+  defaultProfile: ToolsetProfile
+): Promise<ScopedPrincipal | null> {
+  const verifier = preloadJwksVerifier(config);
+  if (!verifier) {
+    return null;
+  }
+  try {
+    const claims = await verifier.verifyToken(token);
+    return claims === null ? null : buildPrincipalFromJwt(claims, defaultProfile, 'jwt_jwks');
+  } catch {
+    return null;
+  }
 }
 
 function isMatchingScopedEntry(
@@ -364,4 +459,33 @@ export function authenticateHttpRequest(
     tryAuthenticateJwt(credential, config, 'sre-ro') ??
     tryAuthenticateStaticBearer(credential, config, staticDefaultProfile)
   );
+}
+
+function tryAuthenticateNonStaticSync(
+  credential: string,
+  config: HttpAuthConfig
+): ScopedPrincipal | null {
+  return (
+    tryAuthenticateScopedFile(credential, config, 'sre-ro') ??
+    tryAuthenticateJwt(credential, config, 'sre-ro')
+  );
+}
+
+export async function authenticateHttpRequestAsync(
+  authHeader: string | undefined,
+  config: HttpAuthConfig
+): Promise<ScopedPrincipal | null> {
+  const credential = extractBearerValue(authHeader);
+  if (credential === null) {
+    return null;
+  }
+  const syncMatch = tryAuthenticateNonStaticSync(credential, config);
+  if (syncMatch !== null) {
+    return syncMatch;
+  }
+  const jwksMatch = await tryAuthenticateJwks(credential, config, 'sre-ro');
+  if (jwksMatch !== null) {
+    return jwksMatch;
+  }
+  return tryAuthenticateStaticBearer(credential, config, config.defaultToolsetProfile ?? 'sre-ro');
 }

@@ -15,7 +15,7 @@ import {
 import { isIpInCidr, isLocalOrPrivateIp } from '../security/ipCidr.js';
 import {
   NPM_MCP_SCOPES,
-  authenticateHttpRequest,
+  authenticateHttpRequestAsync,
   prepareHttpAuthConfig,
   type HttpAuthConfig,
   type ScopedPrincipal,
@@ -652,7 +652,7 @@ async function handleMetricsEndpoint(
     sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' });
     return;
   }
-  const principal = authenticateHttpRequest(req.headers.authorization, ctx.preparedAuth);
+  const principal = await authenticateHttpRequestAsync(req.headers.authorization, ctx.preparedAuth);
   if (principal === null) {
     sendUnauthorized(res, ctx.getServerOrigin());
     return;
@@ -697,7 +697,7 @@ async function handleMcpEndpoint(
     rejectUnauthenticatedMcp(req, res, ctx);
     return;
   }
-  const principal = authenticateHttpRequest(req.headers.authorization, ctx.preparedAuth);
+  const principal = await authenticateHttpRequestAsync(req.headers.authorization, ctx.preparedAuth);
   if (principal === null) {
     rejectUnauthenticatedMcp(req, res, ctx);
     return;

@@ -9,10 +9,12 @@ export default defineConfig({
     include: [
       'tests/security/guardrailsAndSafeMode.test.ts',
       'tests/security/httpAuth.test.ts',
+      'tests/security/oidcJwks.test.ts',
       'tests/security/redactor.test.ts',
       'tests/security/ssrfGuard.test.ts',
       'tests/unit/inventory.test.ts',
       'tests/unit/fileGuard.test.ts',
+      'tests/unit/fleetBatch.test.ts',
       'tests/unit/validators.test.ts',
       'tests/unit/npmClient.test.ts',
       'tests/unit/diagnoseAndSecOps.test.ts',

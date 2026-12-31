@@ -124,6 +124,19 @@ function parseJwtAlg(raw: string | undefined): JwtSupportedAlg | undefined {
   return raw;
 }
 
+function parseJwtJwksTtlSeconds(raw: string | undefined): number | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 3_600) {
+    throw new NpmConfigError(
+      `Invalid MCP_JWT_JWKS_TTL_SECONDS "${raw}" (expected integer 1..3600).`
+    );
+  }
+  return n;
+}
+
 function parseStaticRole(raw: string | undefined): OperatorRole | undefined {
   if (raw === undefined) {
     return undefined;
@@ -160,6 +173,9 @@ function assignDefined<T extends object>(
 function parseJwtFields(env: EnvMap): Partial<HttpAuthConfig> {
   return assignDefined<Partial<HttpAuthConfig>>({}, [
     ['jwtPubkeyFile', getEnv(env, 'MCP_JWT_PUBLIC_KEY_FILE')],
+    ['jwtJwksUrl', getEnv(env, 'MCP_JWT_JWKS_URL')],
+    ['jwtJwksAllowedHosts', parseCsv(getEnv(env, 'MCP_JWT_JWKS_ALLOWED_HOSTS'))],
+    ['jwtJwksTtlSeconds', parseJwtJwksTtlSeconds(getEnv(env, 'MCP_JWT_JWKS_TTL_SECONDS'))],
     ['jwtIssuer', getEnv(env, 'MCP_JWT_ISSUER')],
     ['jwtAudience', getEnv(env, 'MCP_JWT_AUDIENCE')],
     ['jwtAlg', parseJwtAlg(getEnv(env, 'MCP_JWT_ALG'))],
@@ -405,7 +421,8 @@ async function startHttp(
   options: StartRuntimeOptions
 ): Promise<RunningMcpRuntime> {
   const httpCfg = loadHttpServerConfigFromEnv(env);
-  const validatedAuth = prepareHttpAuthConfig(httpCfg.auth);
+  const authInput = httpCfg.auth ? { ...httpCfg.auth, offlineMode: runtime.offline } : undefined;
+  const validatedAuth = prepareHttpAuthConfig(authInput);
   const { clients: sharedClients, ownsClients } = resolveSharedHttpClients(runtime, options);
   try {
     const httpOptions = buildStreamableHttpOptions({

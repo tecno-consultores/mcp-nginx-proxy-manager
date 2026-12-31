@@ -3,8 +3,8 @@
   "metadata": [
     {
       "qa-11x": {
-        "standard": "QA-11X v3.27",
-        "version": "1.2.1",
+        "standard": "QA-11X v3.30",
+        "version": "1.3.0",
         "project": "mcp-nginx-proxy-manager",
         "tier": "enterprise",
         "owner": "Tecno Consultores"
@@ -56,6 +56,12 @@
       "node-type": "system",
       "name": "Public npmjs Registry (registry.npmjs.org)",
       "description": "Optional read-only HTTPS update-check endpoint for doctor --live and upgrade, strictly allowlisted to exact package /latest path with 64 KiB cap, DNS pinning, and air-gap NPM_OFFLINE=true bypass."
+    },
+    {
+      "unique-id": "oidc-jwks-provider",
+      "node-type": "system",
+      "name": "Optional Remote OIDC JWKS Identity Provider (Allowlisted HTTPS)",
+      "description": "Optional read-only HTTPS JWKS endpoint (MCP_JWT_JWKS_URL) restricted by explicit host allowlist (MCP_JWT_JWKS_ALLOWED_HOSTS), DNS-pinned SSRF checks, bounded TTL + per-kid refresh cooldown, stale-if-error fallback, and fail-closed air-gap NPM_OFFLINE=true cutoff."
     }
   ],
   "relationships": [
@@ -118,6 +124,16 @@
           "destination": { "node": "npm-registry" }
         }
       }
+    },
+    {
+      "unique-id": "rel-mcp-to-oidc-jwks",
+      "description": "Opt-in read-only HTTPS GET against allowlisted OIDC JWKS endpoint guarded by DNS-pinned SSRF checks, 256 KiB cap, 5s timeout, per-kid refresh cooldown, and air-gap NPM_OFFLINE=true cutoff.",
+      "relationship-type": {
+        "connects": {
+          "source": { "node": "mcp-npm-server" },
+          "destination": { "node": "oidc-jwks-provider" }
+        }
+      }
     }
   ],
   "controls": {
@@ -171,13 +187,15 @@
         "mcp-npm-server",
         "npm-docs-portal",
         "nvd-cve-feed",
-        "npm-registry"
+        "npm-registry",
+        "oidc-jwks-provider"
       ],
       "relationships": [
         "rel-client-to-mcp",
         "rel-mcp-to-npm-docs",
         "rel-mcp-to-nvd",
-        "rel-mcp-to-npm-registry"
+        "rel-mcp-to-npm-registry",
+        "rel-mcp-to-oidc-jwks"
       ]
     }
   }
